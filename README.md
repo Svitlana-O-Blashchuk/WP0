@@ -13,7 +13,13 @@
   charm_headmodel('sub-01', t1, t2)
 This creates `m2m_sub-01` inside `anatDir` (pass a 4th argument `outputDir` to save it elsewhere, and `true` as a 5th argument to overwrite an existing folder). On Windows, the output folder passed to `charm` cannot contain spaces.
 
-- leadfield_tdcs('data/sub-01/ses-1/anat/m2m_sub-01', 'caps/hd_cap_mni_space.csv', [], matlabToolsPath). 
+- leadfield_tdcs.m usage: in MATLAB (started from the SimNIBS Command Prompt), run:
+  cd('/path/to/scripts')
+  m2mDir = '/path/to/data/sub-01/ses-1/anat/m2m_sub-01';
+  capCsv = '/path/to/caps/hd_cap_mni_space.csv'; % A 74-electrode extended international 10–10 EEG cap layout (Soterix Medical HD-tDCS cap) can be found in the directory (soterix_mni_Space)
+  matlabToolsPath = '/path/to/simnibs_env/Lib/site-packages/simnibs/matlab_tools';
+  leadfield_tdcs(m2mDir, capCsv, [], matlabToolsPath)
+This writes the leadfield HDF5 file to a `leadfield` folder next to `m2m_sub-01` (pass a 3rd argument `leadfieldDir` to save it elsewhere).
 
 - optimize_two_targets(leadfieldFile, targetRight, targetLeft, 'data/sub-01/ses-1/anat', 'sub-01', matlabToolsPath). Targets are the centres of mass of the right and left overlap clusters in
 subject space (mm). Output: `optimization/sub-01_protocol.csv`.
