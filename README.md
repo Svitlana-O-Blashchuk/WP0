@@ -38,9 +38,9 @@ This simulates the post-hoc E-field at the Brainsight-recorded positions and wri
 
 - roi_efield_metrics.py usage: ppen the **SimNIBS Command Prompt** and run:
   cd /d "/path/to/scripts"
-  # Option 1 — using cluster surface patches (clusters.pos):
+  Option 1 — using cluster surface patches (clusters.pos):
   simnibs_python roi_efield_metrics.py --mesh "/path/to/simulation/subject_overlays/sub-01_TDCS_1_scalar_central.msh" --clusters-pos "/path/to/clusters.pos" --output "/path/to/roi_metrics.csv"
-  # Option 2 — using MNI-space NIfTI masks (e.g., overlap clusters or MRS voxels; warped to subject space via m2m/toMNI/Conform2MNI_nonl.nii.gz):
+  Option 2 — using MNI-space NIfTI masks (e.g., overlap clusters or MRS voxels; warped to subject space via m2m/toMNI/Conform2MNI_nonl.nii.gz):
   simnibs_python roi_efield_metrics.py --mesh "/path/to/simulation/subject_overlays/sub-01_TDCS_1_scalar_central.msh" --m2m "/path/to/data/sub-01/ses-1/anat/m2m_sub-01" --mni-mask NAME_ROI="/path/to/NAME_mask_mni.nii.gz" --mni-mask NAME2_ROI="/path/to/NAME2_mask_mni.nii.gz" --output "/path/to/roi_metrics.csv"
 Use `--mask NAME=FILE` instead of `--mni-mask` for NIfTI masks already in subject space; options can also be combined in a single run.
 
