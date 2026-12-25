@@ -36,13 +36,13 @@ This creates an `optimization` folder inside `outputDir` with `sub-01_protocol.c
   simnibs_python simulate_actual_electrodes.py --m2m "/path/to/data/sub-01/ses-1/anat/m2m_sub-01" --protocol "/path/to/data/sub-01/ses-1/anat/optimization/sub-01_protocol.csv" --brainsight "/path/to/recordings/sub-01/ses-2/NFT_Exported Electrodes.txt" --output-dir "/path/to/recordings/sub-01/ses-2/simulation"
 This simulates the post-hoc E-field at the Brainsight-recorded positions and writes `electrodes_used.csv` and `subject_overlays/*_central.msh` into `--output-dir` (use `--planned-positions` instead of `--brainsight` to simulate the theoretical 10-10 montage, or `--dry-run` to check electrode pairing only).
 
-- bash
-simnibs_python roi_efield_metrics.py \
-    --mesh recordings/sub-01/ses-2/simulation/subject_overlays/sub-01_TDCS_1_scalar_central.msh \
-    --clusters-pos clusters.pos --cluster-codes 2=L_cluster,1=R_cluster \
-    --m2m data/sub-01/ses-1/anat/m2m_sub-01 \
-    --mni-mask L_MRS=masks/sub-01_L_space-spm152_mask.nii.gz \
-    --output roi_metrics.csv
+- roi_efield_metrics.py usage: ppen the **SimNIBS Command Prompt** and run:
+  cd /d "/path/to/scripts"
+  # Option 1 — using cluster surface patches (clusters.pos):
+  simnibs_python roi_efield_metrics.py --mesh "/path/to/simulation/subject_overlays/sub-01_TDCS_1_scalar_central.msh" --clusters-pos "/path/to/clusters.pos" --output "/path/to/roi_metrics.csv"
+  # Option 2 — using MNI-space NIfTI masks (e.g., overlap clusters or MRS voxels; warped to subject space via m2m/toMNI/Conform2MNI_nonl.nii.gz):
+  simnibs_python roi_efield_metrics.py --mesh "/path/to/simulation/subject_overlays/sub-01_TDCS_1_scalar_central.msh" --m2m "/path/to/data/sub-01/ses-1/anat/m2m_sub-01" --mni-mask NAME_ROI="/path/to/NAME_mask_mni.nii.gz" --mni-mask NAME2_ROI="/path/to/NAME2_mask_mni.nii.gz" --output "/path/to/roi_metrics.csv"
+Use `--mask NAME=FILE` instead of `--mni-mask` for NIfTI masks already in subject space; options can also be combined in a single run.
 
 4. Tapping_statistics.m usage: edit `tapping_statistics.m` in MATLAB (requires Statistics and Machine Learning Toolbox) by setting `inputDir` (the folder containing `block_level.csv` produced by `score_finger_tapping.py`) and `outputDir`. Save and run in matlab. 
 
