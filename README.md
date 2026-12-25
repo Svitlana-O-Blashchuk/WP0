@@ -21,8 +21,15 @@ This creates `m2m_sub-01` inside `anatDir` (pass a 4th argument `outputDir` to s
   leadfield_tdcs(m2mDir, capCsv, [], matlabToolsPath)
 This writes the leadfield HDF5 file to a `leadfield` folder next to `m2m_sub-01` (pass a 3rd argument `leadfieldDir` to save it elsewhere).
 
-- optimize_two_targets(leadfieldFile, targetRight, targetLeft, 'data/sub-01/ses-1/anat', 'sub-01', matlabToolsPath). Targets are the centres of mass of the right and left overlap clusters in
-subject space (mm). Output: `optimization/sub-01_protocol.csv`.
+- optimize_two_targets.m usage: in MATLAB (started from the SimNIBS Command Prompt), run:
+  cd('/path/to/scripts')
+  leadfieldFile = '/path/to/data/sub-01/ses-1/anat/leadfield/sub-01_leadfield_EEG10-10_UI_Jurak_2007.hdf5';
+  targetRight = [x, y, z]; % subject-space [x, y, z] in mm example [-56.6, -21.1, 22.4]
+  targetLeft  = [x, y, z];
+  outputDir   = '/path/to/data/sub-01/ses-1/anat';
+  matlabToolsPath = '/path/to/simnibs_env/Lib/site-packages/simnibs/matlab_tools';
+  optimize_two_targets(leadfieldFile, targetRight, targetLeft, outputDir, 'sub-01', matlabToolsPath)
+This creates an `optimization` folder inside `outputDir` with `sub-01_protocol.csv` (cathodal currents in mA, zero-current electrodes removed).
 
 - bash
 simnibs_python simulate_actual_electrodes.py \
