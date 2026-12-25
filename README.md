@@ -31,12 +31,10 @@ This writes the leadfield HDF5 file to a `leadfield` folder next to `m2m_sub-01`
   optimize_two_targets(leadfieldFile, targetRight, targetLeft, outputDir, 'sub-01', matlabToolsPath)
 This creates an `optimization` folder inside `outputDir` with `sub-01_protocol.csv` (cathodal currents in mA, zero-current electrodes removed).
 
-- bash
-simnibs_python simulate_actual_electrodes.py \
-    --m2m data/sub-01/ses-1/anat/m2m_sub-01 \
-    --protocol data/sub-01/ses-1/anat/optimization/sub-01_protocol.csv \
-    --brainsight "recordings/sub-01/ses-2/NFT_Exported Electrodes.txt" \
-    --output-dir recordings/sub-01/ses-2/simulation
+- simulate_actual_electrodes.py usage: open the **SimNIBS Command Prompt** and run:
+  cd /d "/path/to/scripts"
+  simnibs_python simulate_actual_electrodes.py --m2m "/path/to/data/sub-01/ses-1/anat/m2m_sub-01" --protocol "/path/to/data/sub-01/ses-1/anat/optimization/sub-01_protocol.csv" --brainsight "/path/to/recordings/sub-01/ses-2/NFT_Exported Electrodes.txt" --output-dir "/path/to/recordings/sub-01/ses-2/simulation"
+This simulates the post-hoc E-field at the Brainsight-recorded positions and writes `electrodes_used.csv` and `subject_overlays/*_central.msh` into `--output-dir` (use `--planned-positions` instead of `--brainsight` to simulate the theoretical 10-10 montage, or `--dry-run` to check electrode pairing only).
 
 - bash
 simnibs_python roi_efield_metrics.py \
