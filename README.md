@@ -46,9 +46,7 @@ Use `--mask NAME=FILE` instead of `--mni-mask` for NIfTI masks already in subjec
 
 4. Tapping_statistics.m usage: edit `tapping_statistics.m` in MATLAB (requires Statistics and Machine Learning Toolbox) by setting `inputDir` (the folder containing `block_level.csv` produced by `score_finger_tapping.py`) and `outputDir`. Save and run in matlab.
 
-5. preproc
-
-6. fit
+5. fsl_mrs_megapress_pipeline.sh usage: Put all BIDS-named NIfTI files in one folder (no subfolders): the MEGA-PRESS spectra (`*_svs.nii.gz`), their matching water references (`*_ref.nii.gz`) and one T1w image per subject/session (`*_T1w.nii` or `*_T1w.nii.gz`). The spectra should contain interleaved OFF and ON transients along `DIM_DYN`, starting with OFF. At the top of the script, set `BIDS_DIR`, `DIFF_BASIS_DIR` and `OFF_BASIS_DIR` (basis sets in FSL-MRS JSON format), and set `N_WATER_TRANSIENTS` to the number of unique water transients. By default, the script keeps six metabolites from the DIFF basis and adds macromolecule peaks at 0.9 and 3.0 ppm. To use your own DIFF basis unchanged, set `DIFF_METABS=""` and `ADD_DIFF_MM=false`, and set `DIFF_MM_NAME` to the name of its 3.0 ppm macromolecule peak (or `""` if there is none). With FSL and FSL-MRS (tested with 2.4.12) available in the terminal, run: `bash fsl_mrs_megapress_pipeline.sh`. This preprocesses the spectra, segments the tissue and fits the DIFF and OFF spectra. Results are saved in `derivatives/fsl_mrs` inside `BIDS_DIR` (change `OUT_DIR` to save them elsewhere), with `FIT/results.csv` holding one row per scan. Rerunning the script skips steps that are already done.
 
 7. qc
 
