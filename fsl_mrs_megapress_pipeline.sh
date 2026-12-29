@@ -406,6 +406,7 @@ for s in "${SVS_FILES[@]}"; do
   fi
 
   echo "FIT  $n"
+  t1=$(find_t1 "$seskey")
   mkdir -p "$out"
   rm -f "$out/ratios.csv"
   {
@@ -417,6 +418,7 @@ for s in "${SVS_FILES[@]}"; do
       --algo MH \
       --h2o "$in/wref.nii.gz" \
       --tissue_frac "$segjson" \
+      --t1 "$t1" \
       --internal_ref NAA NAAG \
       --combine NAA NAAG \
       "${GABA_COMBINE_ARGS[@]}" \
@@ -430,6 +432,7 @@ for s in "${SVS_FILES[@]}"; do
       --output "$out/off" \
       --h2o "$in/wref.nii.gz" \
       --tissue_frac "$segjson" \
+      --t1 "$t1" \
       --combine Cr PCr \
       --combine NAA NAAG \
       --combine Glu Gln \
