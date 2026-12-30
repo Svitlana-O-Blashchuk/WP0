@@ -1,0 +1,1814 @@
+% How to use: set BOLD_SOURCES, ROI_MASKS and BEH_SOURCES (score_finger_tapping.py output) below.
+% Set MRS_FIT_DIR to the FSL-MRS FIT folder (with QC_FSL_MRS.xlsx), or leave it empty for BOLD-behavior only.
+% Set DESIGN_FILE or ACTIVE_PRE_DIR/SHAM_PRE_DIR for carryover and condition-labelled behavioral data.
+% Run in MATLAB (requires Statistics and Machine Learning Toolbox; no SPM needed).
+
+clearvars; clc;
+
+% --- Paths and inputs -----------------------------------------------------
+MRS_FIT_DIR      = '';  % FSL-MRS FIT folder from fsl_mrs_megapress_pipeline.sh (empty = skip MRS analyses)
+MRS_RESULTS_FILE = '';  % empty = <MRS_FIT_DIR>/results.csv
+MRS_QC_FILE      = '';  % empty = <MRS_FIT_DIR>/QC_FSL_MRS.xlsx (or .csv)
+
+% BOLD data, in chronological order: {session_name, path to SPM level-1 folder}
+BOLD_SOURCES = { ...
+    'ses2', ''; ...
+    'ses3', ''; ...
+};
+CONTRAST_PATTERN = '*con_0001.nii*';
+
+% Cluster ROI masks: {display_name, path to binary NIfTI mask, tier ('primary'/'secondary'), matching MRS voxel}
+% Use '' for the matching MRS voxel if the cluster has none; '' for tier if no tiers are used.
+ROI_MASKS = { ...
+    'Cluster_1', '', 'primary',   'R_SMG'; ...
+    'Cluster_2', '', 'primary',   'L_SMG'; ...
+    'Cluster_3', '', 'secondary', '';      ...
+    'Cluster_4', '', 'secondary', '';      ...
+};
+
+% Behavioral data: {session_name, path to score_finger_tapping.py folder or run_summary.csv/.xlsx}
+BEH_SOURCES = { ...
+    'ses2', ''; ...
+    'ses3', ''; ...
+};
+BEH_SESSION_RULES = {}; % optional for one shared run_summary.csv, e.g. {'*pre_stim*', 'stim'; '*pre_sham*', 'sham'}
+
+% Carryover check (Session 3 baseline: Session 2 active vs sham)
+CARRYOVER_SESSION = 'ses3';
+DESIGN_FILE       = ''; % optional CSV/XLSX with columns: subject, ses2_condition ('stim'/'sham')
+ACTIVE_PRE_DIR    = ''; % optional: SPM pre-stim folder (used to infer ses2_condition if DESIGN_FILE is empty)
+SHAM_PRE_DIR      = ''; % optional: SPM pre-sham folder (used to infer ses2_condition if DESIGN_FILE is empty)
+COND_ACTIVE       = 'stim';
+COND_CONTROL      = 'sham';
+
+% Output folder (empty = baseline_correlations_output next to this script)
+OUTPUT_DIR = '';
+
+% --- Adjustable settings --------------------------------------------------
+% Rules matching MRS BIDS acquisition labels (acq- or scan_id; * is wildcard)
+MRS_TIME_RULES      = {'*Pre*', 'pre'};
+MRS_CONDITION_RULES = {'*Stimulation*', 'stim'; '*Sham*', 'sham'};
+MRS_VOXEL_RULES     = {'*LS2*', 'L_SMG'; '*RS2*', 'R_SMG'};
+MRS_SESSION_RULES   = {}; % optional explicit BIDS ses- mapping, e.g. {'ses-2', 'ses2'; 'ses-4', 'ses3'}
+
+% Metabolite names in FSL-MRS concentrations.csv / QC workbook
+GABA_NAMES = {'GABA+', 'GABA'};
+GLX_NAMES  = {'Glu+Gln', 'Glx'};
+TCR_NAMES  = {'Cr+PCr', 'tCr', 'Cr'};
+
+% MRS QC settings
+EXCLUDE_DECISIONS    = {'Fail'};     % effective scan decisions excluded from all analyses
+OUTLIER_DECISIONS    = {'Outlier'};  % effective scan decisions excluded in outlier robustness check
+USE_METABOLITE_QC    = true;         % also apply R3_b / R4_a metabolite QC if present
+EXCLUDE_OFF_LW_PHASE = true;         % additionally exclude OFF Glx when OFF linewidth or phase fails > SD threshold
+OFF_SD_THRESH        = 3;            % SD threshold for OFF linewidth / static phase / linear phase
+
+% Behavioral metrics from score_finger_tapping.py: {key, column_name, display_label}
+BEH_METRICS = { ...
+    'rt',    'mean_rt_s',                 'Reaction time (s)'; ...
+    'seq',   'sequence_accuracy_percent', 'Sequence accuracy (%)'; ...
+    'sound', 'sound_accuracy_percent',    'Sound-based accuracy (%)'; ...
+};
+
+INCLUDE_SUBJECTS = {};     % optional cellstr of subject IDs to keep
+EXCLUDE_SUBJECTS = {};     % optional cellstr of subject IDs to drop
+SUBJECT_PREFIX   = '';     % optional prefix filter, e.g. 'C'
+
+N_PERM   = 10000;          % permutations for two-sided Spearman p-value
+N_BOOT   = 10000;          % resamples for BCa bootstrap 95% CI
+ALPHA    = 0.05;           % significance level (CI = 1 - ALPHA)
+RNG_SEED = 20261222;       % fixed seed for reproducible permutation/bootstrap
+
+% --- Validate paths -------------------------------------------------------
+scriptDir = fileparts(mfilename('fullpath'));
+if strlength(string(scriptDir)) == 0
+    scriptDir = pwd;
+end
+if strlength(string(OUTPUT_DIR)) == 0
+    OUTPUT_DIR = fullfile(scriptDir, 'baseline_correlations_output');
+end
+
+useMRS = strlength(string(MRS_FIT_DIR)) > 0;
+ROI_MASKS = validate_config(MRS_FIT_DIR, BOLD_SOURCES, ROI_MASKS, BEH_SOURCES);
+[behSources, conditionBeh] = prepare_behavioral_sources(BEH_SOURCES, BEH_SESSION_RULES, BOLD_SOURCES, ...
+    COND_ACTIVE, COND_CONTROL, DESIGN_FILE, ACTIVE_PRE_DIR, SHAM_PRE_DIR);
+
+% --- 1. Load MRS baseline scans and apply QC (optional) --------------------
+clusters = reshape(string(ROI_MASKS(:,1)), 1, []);
+voxelLinks = reshape(string(ROI_MASKS(:,4)), 1, []);
+sessions = reshape(string(BOLD_SOURCES(:,1)), 1, []);
+voxels = strings(1, 0);
+mrsScans = table(strings(0,1), strings(0,1), strings(0,1), 'VariableNames', {'subject', 'session', 'condition'});
+if useMRS
+    [mrsResultsFile, mrsQcFile] = resolve_mrs_files(MRS_FIT_DIR, MRS_RESULTS_FILE, MRS_QC_FILE);
+    mrsScans = load_mrs_scans(MRS_FIT_DIR, mrsResultsFile, mrsQcFile, ...
+        MRS_TIME_RULES, MRS_CONDITION_RULES, MRS_VOXEL_RULES, MRS_SESSION_RULES, ...
+        sessions, GABA_NAMES, GLX_NAMES, TCR_NAMES, ...
+        EXCLUDE_DECISIONS, OUTLIER_DECISIONS, USE_METABOLITE_QC, ...
+        EXCLUDE_OFF_LW_PHASE, OFF_SD_THRESH);
+    if ~isempty(MRS_VOXEL_RULES)
+        voxels = reshape(unique(string(MRS_VOXEL_RULES(:,2)), 'stable'), 1, []);
+    end
+    voxels = voxels(ismember(voxels, mrsScans.voxel));
+end
+
+% --- 2. Load BOLD ROI contrast estimates from SPM level-1 NIfTIs ----------
+[boldLong, maskInfo] = load_bold_sources(BOLD_SOURCES, CONTRAST_PATTERN, ROI_MASKS);
+
+% --- 3. Load behavioral scores from score_finger_tapping.py ---------------
+behLong = load_behavioral_sources(behSources, BEH_SESSION_RULES, BEH_METRICS);
+
+% --- 4. Resolve Session 2 condition & align subjects/sessions -------------
+% BOLD and behavioral data define the participants; each correlation uses
+% the participants with both values available.
+commonSubs = intersect(unique(boldLong.subject), unique(behLong.subject));
+commonSubs = filter_subject_list(commonSubs, INCLUDE_SUBJECTS, EXCLUDE_SUBJECTS, SUBJECT_PREFIX);
+if isempty(commonSubs)
+    error('No overlapping subjects found across BOLD_SOURCES and BEH_SOURCES.');
+end
+
+condMap = resolve_ses2_condition(commonSubs, DESIGN_FILE, BOLD_SOURCES, CONTRAST_PATTERN, ...
+    ACTIVE_PRE_DIR, SHAM_PRE_DIR, mrsScans, COND_ACTIVE, COND_CONTROL);
+
+if conditionBeh
+    behLong = remap_behavioral_conditions(behLong, commonSubs, condMap, BOLD_SOURCES, ...
+        COND_ACTIVE, COND_CONTROL, BEH_METRICS);
+end
+
+mrsScans = mrsScans(ismember(mrsScans.subject, commonSubs), :);
+boldLong = boldLong(ismember(boldLong.subject, commonSubs), :);
+behLong  = behLong(ismember(behLong.subject, commonSubs), :);
+
+if useMRS
+    naMask = strcmpi(mrsScans.decision, "Needs attention");
+    if any(naMask)
+        fprintf('WARNING: %d baseline MRS scan(s) marked "Needs attention" (kept in main analysis):\n', sum(naMask));
+        for k = find(naMask)'
+            fprintf('  - %s\n', char(mrsScans.scan_id(k)));
+        end
+        fprintf('\n');
+    end
+end
+
+% --- 5. Build long tables and per-participant baseline averages -----------
+[longMain, meanMain, varLabels] = build_analysis_tables(mrsScans, boldLong, behLong, ...
+    commonSubs, voxels, clusters, maskInfo, BEH_METRICS, false);
+
+% --- 6. Baseline stability (paired t & Wilcoxon) + ICC(2,1) ---------------
+stabVars = build_stability_varlist(voxels, clusters, BEH_METRICS);
+stabTbl = run_stability_and_icc(longMain, sessions, stabVars, varLabels);
+
+% --- 7. Carryover check on CARRYOVER_SESSION baseline ---------------------
+carryTbl = run_carryover_tests(longMain, CARRYOVER_SESSION, condMap, stabVars, varLabels, ...
+    COND_ACTIVE, COND_CONTROL);
+
+% --- 8. Main Spearman correlations + robustness checks --------------------
+originalRng = rng;
+rng(RNG_SEED, 'twister');
+tCrMetrics = {'gaba_tCr', 'GABA+/tCr', false; 'off_glx_tCr', 'OFF Glx/tCr', false; 'ratio_tCr', 'Glx/GABA+', true};
+h2oMetrics = {'gaba_H2O', 'GABA+/H2O', false; 'off_glx_H2O', 'OFF Glx/H2O', false; 'ratio_H2O', 'Glx/GABA+ (H2O)', true};
+
+[corrBoldBeh, looTbl] = run_bold_beh_correlations(meanMain, ROI_MASKS, BEH_METRICS, ...
+    varLabels, N_PERM, N_BOOT, ALPHA);
+
+corrBold = table(); corrBeh = table();
+robOutBold = table(); robOutBeh = table();
+robH2OBold = table(); robH2OBeh = table();
+if useMRS
+    [~, meanNoOut, ~] = build_analysis_tables(mrsScans, boldLong, behLong, ...
+        commonSubs, voxels, clusters, maskInfo, BEH_METRICS, true);
+    rng(RNG_SEED, 'twister');   % independent, reproducible sequence for the MRS analyses
+    [corrBold, corrBeh, looMRS] = run_mrs_correlations(meanMain, voxels, tCrMetrics, BEH_METRICS, ...
+        varLabels, N_PERM, N_BOOT, ALPHA, true, clusters, voxelLinks);
+    looTbl = [looTbl; looMRS];
+    [robOutBold, robOutBeh, ~] = run_mrs_correlations(meanNoOut, voxels, tCrMetrics, BEH_METRICS, ...
+        varLabels, N_PERM, N_BOOT, ALPHA, false, clusters, voxelLinks);
+    [robH2OBold, robH2OBeh, ~] = run_mrs_correlations(meanMain, voxels, h2oMetrics, BEH_METRICS, ...
+        varLabels, N_PERM, N_BOOT, ALPHA, false, clusters, voxelLinks);
+end
+rng(originalRng);
+
+% --- 9. Print report and save outputs -------------------------------------
+reportText = format_report(commonSubs, sessions, voxels, ROI_MASKS, maskInfo, useMRS, mrsScans, ...
+    stabTbl, carryTbl, corrBoldBeh, corrBold, corrBeh, robOutBold, robOutBeh, robH2OBold, robH2OBeh, ...
+    CARRYOVER_SESSION, COND_ACTIVE, COND_CONTROL, N_PERM, N_BOOT, ALPHA, RNG_SEED, ...
+    EXCLUDE_OFF_LW_PHASE, OFF_SD_THRESH);
+
+fprintf('%s', reportText);
+if ~isfolder(OUTPUT_DIR)
+    mkdir(OUTPUT_DIR);
+end
+
+fid = fopen(fullfile(OUTPUT_DIR, 'baseline_correlations_report.txt'), 'w');
+if fid == -1
+    error('Could not write the report in %s', OUTPUT_DIR);
+end
+fprintf(fid, '%s', reportText);
+fclose(fid);
+
+writetable(meanMain,    fullfile(OUTPUT_DIR, 'participant_baseline_means.csv'));
+writetable(stabTbl,     fullfile(OUTPUT_DIR, 'baseline_stability_icc.csv'));
+writetable(carryTbl,    fullfile(OUTPUT_DIR, 'carryover_tests.csv'));
+writetable(corrBoldBeh, fullfile(OUTPUT_DIR, 'correlations_bold_behavior.csv'));
+if useMRS
+    writetable(mrsScans, fullfile(OUTPUT_DIR, 'mrs_scan_qc_audit.csv'));
+    writetable(corrBold, fullfile(OUTPUT_DIR, 'correlations_mrs_bold.csv'));
+    writetable(corrBeh,  fullfile(OUTPUT_DIR, 'correlations_mrs_behavior.csv'));
+    robOutTbl = combine_families(robOutBold, robOutBeh);
+    robH2OTbl = combine_families(robH2OBold, robH2OBeh);
+    writetable(robOutTbl, fullfile(OUTPUT_DIR, 'robustness_no_outliers.csv'));
+    writetable(robH2OTbl, fullfile(OUTPUT_DIR, 'robustness_h2o.csv'));
+end
+writetable(looTbl, fullfile(OUTPUT_DIR, 'loo_details.csv'));
+
+fprintf('\nSaved outputs to: %s\n', OUTPUT_DIR);
+
+% =========================================================================
+% Helper functions
+% =========================================================================
+
+function roiMasks = validate_config(fitDir, boldSources, roiMasks, behSources)
+    if strlength(string(fitDir)) > 0 && ~isfolder(fitDir)
+        error('Set MRS_FIT_DIR to an existing FSL-MRS FIT folder.');
+    end
+    for i = 1:size(boldSources, 1)
+        if strlength(string(boldSources{i,2})) == 0 || ~isfolder(boldSources{i,2})
+            error('Set BOLD_SOURCES{%d,2} to an existing SPM level-1 folder.', i);
+        end
+    end
+    if isempty(roiMasks) || size(roiMasks, 2) < 2 || size(roiMasks, 2) > 4
+        error('ROI_MASKS must have columns: display name, mask file, tier, matching MRS voxel.');
+    end
+    while size(roiMasks, 2) < 4
+        roiMasks(:, end+1) = {''}; %#ok<AGROW>
+    end
+    for i = 1:size(roiMasks, 1)
+        if strlength(string(roiMasks{i,2})) == 0 || ~isfile(roiMasks{i,2})
+            error('Set ROI_MASKS{%d,2} to an existing binary NIfTI mask file.', i);
+        end
+        tier = lower(strtrim(string(roiMasks{i,3})));
+        if ~any(tier == ["", "primary", "secondary"])
+            error("ROI_MASKS{%d,3} must be 'primary', 'secondary' or ''.", i);
+        end
+        roiMasks{i,3} = char(tier);
+    end
+    names = reshape(string(roiMasks(:,1)), 1, []);
+    if numel(unique(names)) ~= numel(names)
+        error('ROI_MASKS display names must be unique.');
+    end
+    links = reshape(string(roiMasks(:,4)), 1, []);
+    links = links(strlength(links) > 0);
+    if numel(unique(links)) ~= numel(links)
+        error('Each MRS voxel can be linked to only one cluster in ROI_MASKS.');
+    end
+    for i = 1:size(behSources, 1)
+        if strlength(string(behSources{i,2})) == 0
+            error('Set BEH_SOURCES{%d,2} to a score_finger_tapping.py folder or run_summary.csv/.xlsx.', i);
+        end
+    end
+end
+
+function [resFile, qcFile] = resolve_mrs_files(fitDir, resFileIn, qcFileIn)
+    if strlength(string(resFileIn)) > 0
+        resFile = char(resFileIn);
+    else
+        resFile = fullfile(char(fitDir), 'results.csv');
+    end
+    if strlength(string(qcFileIn)) > 0
+        qcFile = char(qcFileIn);
+    else
+        c1 = fullfile(char(fitDir), 'QC_FSL_MRS.xlsx');
+        c2 = fullfile(char(fitDir), 'QC_FSL_MRS.csv');
+        if isfile(c1)
+            qcFile = c1;
+        elseif isfile(c2)
+            qcFile = c2;
+        else
+            qcFile = '';
+        end
+    end
+end
+
+function [sources, hasCond] = prepare_behavioral_sources(sources, rules, boldSources, ...
+        condActive, condControl, designFile, activeDir, shamDir)
+    chrono = reshape(string(boldSources(:,1)), 1, []);
+    conds = [string(condActive), string(condControl)];
+    conds = conds(~ismember(conds, chrono));
+    srcLabels = reshape(string(sources(:,1)), 1, []);
+    ruleLabels = strings(1, 0);
+    if ~isempty(rules)
+        ruleLabels = reshape(string(rules(:,2)), 1, []);
+    end
+    hasCond = any(ismember([srcLabels, ruleLabels], conds));
+    if ~hasCond
+        return;
+    end
+    if size(boldSources, 1) ~= 2
+        error('Condition-labelled behavioral data require exactly two chronological rows in BOLD_SOURCES.');
+    end
+    if strlength(string(designFile)) > 0 && ~isfile(designFile)
+        error('DESIGN_FILE not found: %s', designFile);
+    end
+    if ~isempty(rules)
+        expanded = cell(0, 2);
+        readCond = conds(ismember(conds, ruleLabels));
+        for i = 1:size(sources, 1)
+            lab = string(sources{i,1});
+            keepLabels = lab(ismember(lab, ruleLabels) & ~ismember(lab, conds));
+            for k = 1:numel(keepLabels)
+                expanded(end+1, :) = {char(keepLabels(k)), sources{i,2}}; %#ok<AGROW>
+            end
+            seen = strings(1, 0);
+            for j = 1:i-1
+                seen(end+1) = string(sources{j,2}); %#ok<AGROW>
+            end
+            if ~any(seen == string(sources{i,2}))
+                for k = 1:numel(readCond)
+                    expanded(end+1, :) = {char(readCond(k)), sources{i,2}}; %#ok<AGROW>
+                end
+            end
+        end
+        sources = expanded;
+    end
+end
+
+% --- MRS loading & QC -----------------------------------------------------
+
+function scans = load_mrs_scans(fitDir, resFile, qcFile, timeRules, condRules, voxelRules, ...
+        sesRules, chronoSessions, gabaNames, glxNames, tcrNames, ...
+        excludeDecisions, outlierDecisions, useMetabQC, exclOffLwPhase, offSdThresh)
+
+    if isfile(resFile)
+        T = readtable(resFile, 'TextType', 'string', 'VariableNamingRule', 'preserve');
+        vnames = string(T.Properties.VariableNames);
+        scanCol = find(strcmpi(vnames, "scan") | strcmpi(vnames, "scan_id"), 1);
+        if isempty(scanCol)
+            error('results.csv has no scan/scan_id column: %s', resFile);
+        end
+        ids = string(T{:, scanCol});
+        gabaTCrCol = find(strcmpi(vnames, "GABA+/tCr"), 1);
+        gabaH2OCol = find(strcmpi(vnames, "GABA+/H2O"), 1);
+        gabaTCr = nan(height(T), 1);
+        gabaH2O = nan(height(T), 1);
+        if ~isempty(gabaTCrCol), gabaTCr = to_double_vec(T{:, gabaTCrCol}); end
+        if ~isempty(gabaH2OCol), gabaH2O = to_double_vec(T{:, gabaH2OCol}); end
+    else
+        d = dir(fitDir);
+        ids = strings(0, 1);
+        for k = 1:numel(d)
+            if d(k).isdir && ~startsWith(d(k).name, '.') && isfolder(fullfile(fitDir, d(k).name, 'diff'))
+                ids(end+1, 1) = string(d(k).name); %#ok<AGROW>
+            end
+        end
+        if isempty(ids)
+            error('No results.csv or scan folders found in %s', fitDir);
+        end
+        gabaTCr = nan(numel(ids), 1);
+        gabaH2O = nan(numel(ids), 1);
+    end
+
+    n = numel(ids);
+    scans = table(ids, strings(n,1), strings(n,1), strings(n,1), nan(n,1), ...
+        strings(n,1), strings(n,1), strings(n,1), strings(n,1), ...
+        gabaTCr, nan(n,1), gabaH2O, nan(n,1), ...
+        'VariableNames', {'scan_id','subject','bids_ses','acq','ses_num', ...
+        'time','condition','voxel','session', ...
+        'gaba_tCr','off_glx_tCr','gaba_H2O','off_glx_H2O'});
+
+    % Read QC workbook (if present)
+    qc = read_qc_workbook(qcFile);
+
+    gabaStr = string(gabaNames);
+    glxStr  = string(glxNames);
+    tcrStr  = string(tcrNames);
+
+    for i = 1:n
+        ent = bids_entities(ids(i));
+        scans.subject(i)  = ent.sub;
+        scans.bids_ses(i) = ent.ses;
+        scans.acq(i)      = ent.acq;
+        scans.ses_num(i)  = str2double(regexprep(ent.ses, '[^0-9.]', ''));
+        if isnan(scans.ses_num(i)), scans.ses_num(i) = i; end
+
+        lbl = ent.acq;
+        if strlength(lbl) == 0, lbl = ids(i); end
+        scans.time(i)      = match_rules(lbl, timeRules);
+        scans.condition(i) = match_rules(lbl, condRules);
+        scans.voxel(i)     = match_rules(lbl, voxelRules);
+
+        % Fallback for DIFF GABA+/tCr and GABA+/H2O from diff/concentrations.csv
+        diffFile = fullfile(char(fitDir), char(ids(i)), 'diff', 'concentrations.csv');
+        if isnan(scans.gaba_tCr(i))
+            [scans.gaba_tCr(i), h2oVal] = read_conc_values(diffFile, gabaStr, tcrStr);
+            if isnan(scans.gaba_H2O(i)), scans.gaba_H2O(i) = h2oVal; end
+        elseif isnan(scans.gaba_H2O(i))
+            [~, scans.gaba_H2O(i)] = read_conc_values(diffFile, gabaStr, tcrStr);
+        end
+
+        % OFF Glx/tCr and OFF Glx/H2O from off/concentrations.csv (fallback: QC Metabolites_off)
+        offFile = fullfile(char(fitDir), char(ids(i)), 'off', 'concentrations.csv');
+        [vTCr, vH2O] = read_conc_values(offFile, glxStr, tcrStr);
+        if (isnan(vTCr) || isnan(vH2O)) && ~isempty(qc.off)
+            if isnan(vTCr), vTCr = read_qc_metab_val(qc.off, ids(i), glxStr, " (/tCr)"); end
+            if isnan(vH2O), vH2O = read_qc_metab_val(qc.off, ids(i), glxStr, " (mmol/kg)"); end
+        end
+        scans.off_glx_tCr(i) = vTCr;
+        scans.off_glx_H2O(i) = vH2O;
+    end
+
+    % Apply QC across ALL scans first (so group SD for OFF linewidth/phase uses full group)
+    scans = apply_mrs_qc(scans, qc, string(excludeDecisions), string(outlierDecisions), ...
+        useMetabQC, gabaStr, glxStr, exclOffLwPhase, offSdThresh);
+
+    % Keep only baseline (pre-stimulation) scans for configured voxels
+    isBase = scans.time == "pre" & strlength(scans.voxel) > 0;
+    scans = scans(isBase, :);
+    if isempty(scans)
+        error('No baseline MRS scans matched MRS_TIME_RULES and MRS_VOXEL_RULES.');
+    end
+
+    % Map BIDS sessions to chronological baseline session names (e.g. ses2, ses3)
+    scans = assign_mrs_sessions(scans, sesRules, chronoSessions);
+
+    % Per-scan Glx/GABA+ ratios (both tCr- and H2O-referenced)
+    scans.ratio_tCr = scans.off_glx_tCr ./ scans.gaba_tCr;
+    scans.ratio_tCr(~(scans.gaba_tCr > 0 & scans.off_glx_tCr > 0)) = NaN;
+    scans.ratio_H2O = scans.off_glx_H2O ./ scans.gaba_H2O;
+    scans.ratio_H2O(~(scans.gaba_H2O > 0 & scans.off_glx_H2O > 0)) = NaN;
+end
+
+function scans = assign_mrs_sessions(scans, sesRules, chronoSessions)
+    n = height(scans);
+    scans.session = strings(n, 1);
+    if ~isempty(sesRules)
+        for i = 1:n
+            tok = "ses-" + scans.bids_ses(i);
+            m = match_rules(tok, sesRules);
+            if strlength(m) == 0
+                m = match_rules(scans.bids_ses(i), sesRules);
+            end
+            scans.session(i) = m;
+        end
+        return;
+    end
+    % Automatic mapping: order distinct BIDS ses_num per participant -> chronoSessions
+    subs = unique(scans.subject, 'stable');
+    for s = 1:numel(subs)
+        idx = find(scans.subject == subs(s));
+        uSes = sort(unique(scans.ses_num(idx)));
+        for k = 1:min(numel(uSes), numel(chronoSessions))
+            mIdx = idx(scans.ses_num(idx) == uSes(k));
+            scans.session(mIdx) = chronoSessions(k);
+        end
+    end
+end
+
+function scans = apply_mrs_qc(scans, qc, excludeDecisions, outlierDecisions, ...
+        useMetabQC, gabaNames, glxNames, exclOffLwPhase, offSdThresh)
+    n = height(scans);
+    scans.decision        = strings(n, 1);
+    scans.gaba_status     = repmat("ok", n, 1);
+    scans.off_status      = repmat("ok", n, 1);
+    scans.off_lw_phase_fail = false(n, 1);
+    scans.qc_note         = strings(n, 1);
+    scans.qc_group        = scans.voxel;
+
+    if ~isempty(qc.scanTable)
+        Q = qc.scanTable;
+        for i = 1:n
+            id = scans.scan_id(i);
+            k = find(Q.ids == id, 1);
+            notes = strings(0, 1);
+            if isempty(k)
+                scans.qc_note(i) = "not in QC sheet";
+                continue;
+            end
+            grp = table_value(Q, id, "group");
+            if strlength(grp) > 0, scans.qc_group(i) = grp; end
+
+            manual = table_value(Q, id, "final_decision_manual");
+            final  = table_value(Q, id, "final_decision");
+            if final == ""
+                final = recompute_qc_decision(Q, k);
+            end
+            if manual ~= ""
+                decision = manual;
+                notes(end+1) = "manual " + manual; %#ok<AGROW>
+            else
+                decision = final;
+            end
+            scans.decision(i) = decision;
+
+            pre = table_value(Q, id, "QC_preproc");
+            fit = table_value(Q, id, "QC_FIT");
+            status = "ok";
+            if any(strcmpi(decision, excludeDecisions)) || (strcmpi(pre, "Fail") && strcmpi(fit, "Fail"))
+                status = "excluded";
+            elseif any(strcmpi(decision, outlierDecisions))
+                status = "outlier";
+            end
+
+            gStatus = status;
+            oStatus = status;
+            if useMetabQC
+                [gS, gN] = metab_qc_status(qc.diff, id, gabaNames, "excluded", "excluded");
+                [oS, oN] = metab_qc_status(qc.off,  id, glxNames,  "outlier",  "outlier");
+                if gN ~= "", notes(end+1) = "diff " + gN; end %#ok<AGROW>
+                if oN ~= "", notes(end+1) = "off " + oN;  end %#ok<AGROW>
+                if ~(manual ~= "" && strcmpi(manual, "Pass"))
+                    gStatus = worse_status(gStatus, gS);
+                    oStatus = worse_status(oStatus, oS);
+                end
+            end
+            scans.gaba_status(i) = gStatus;
+            scans.off_status(i)  = oStatus;
+            scans.qc_note(i)     = strjoin(notes, "; ");
+        end
+    end
+
+    % Additional edit-OFF linewidth / phase exclusion (> mean +/- OFF_SD_THRESH*SD within group)
+    if exclOffLwPhase
+        if ~isempty(qc.metrics)
+            M = qc.metrics;
+            lwCol = pick_header(M.hdr, ["off_lw_Hz", "off_linewidth_Hz"]);
+            p0Col = pick_header(M.hdr, ["off_phase0_deg"]);
+            p1Col = pick_header(M.hdr, ["off_phase1_deg_ppm", "off_phase1_deg_per_ppm"]);
+            offLw = nan(n, 1); offP0 = nan(n, 1); offP1 = nan(n, 1);
+            for i = 1:n
+                id = scans.scan_id(i);
+                if lwCol ~= "", offLw(i) = str2double(table_value(M, id, lwCol)); end
+                if p0Col ~= "", offP0(i) = str2double(table_value(M, id, p0Col)); end
+                if p1Col ~= "", offP1(i) = str2double(table_value(M, id, p1Col)); end
+                gM = table_value(M, id, "group");
+                if gM ~= "", scans.qc_group(i) = gM; end
+            end
+            uGrps = unique(scans.qc_group);
+            for g = 1:numel(uGrps)
+                inG = scans.qc_group == uGrps(g);
+                ref = inG & scans.gaba_status ~= "excluded";
+                if sum(ref) < 3, ref = inG; end
+                flagCols = {offLw, 'off_lw'; offP0, 'off_phase0'; offP1, 'off_phase1'};
+                for fc = 1:size(flagCols, 1)
+                    vals = flagCols{fc, 1};
+                    rVals = vals(ref); rVals = rVals(~isnan(rVals));
+                    if numel(rVals) < 3, continue; end
+                    mu = mean(rVals); sd = std(rVals);
+                    if sd <= 0, continue; end
+                    bad = find(inG & ~isnan(vals) & abs(vals - mu) > offSdThresh * sd);
+                    for bi = bad'
+                        scans.off_lw_phase_fail(bi) = true;
+                        scans.off_status(bi) = "excluded";
+                        tag = string(flagCols{fc, 2}) + sprintf('>%.0fSD', offSdThresh);
+                        if strlength(scans.qc_note(bi)) == 0
+                            scans.qc_note(bi) = tag;
+                        else
+                            scans.qc_note(bi) = scans.qc_note(bi) + "; " + tag;
+                        end
+                    end
+                end
+            end
+        elseif ~isempty(qc.scanTable)
+            % Fallback if only QC CSV without QC_metrics sheet is provided
+            Q = qc.scanTable;
+            for i = 1:n
+                id = scans.scan_id(i);
+                r4e = table_value(Q, id, "R4_e_linewidth>3SD");
+                r4g = table_value(Q, id, "R4_g_static_phase>3SD");
+                r4h = table_value(Q, id, "R4_h_linear_phase>3SD");
+                if any(strcmpi([r4e, r4g, r4h], "Fail"))
+                    scans.off_lw_phase_fail(i) = true;
+                    scans.off_status(i) = "excluded";
+                end
+            end
+        end
+    end
+end
+
+function d = recompute_qc_decision(Q, rowIdx)
+    % Mirrors QC_FSL_MRS.xlsx formula when Excel has not cached formula values
+    pre  = get_cell_by_hdr(Q, rowIdx, "QC_preproc");
+    fit  = get_cell_by_hdr(Q, rowIdx, "QC_FIT");
+    r1a  = get_cell_by_hdr(Q, rowIdx, "R1_a_diff_corr_r<0.5");
+    r1b  = get_cell_by_hdr(Q, rowIdx, "R1_b_diff_corr<mean-3SD");
+    r2a  = get_cell_by_hdr(Q, rowIdx, "R2_a_NAA_SNR_diff<80");
+    r2b  = get_cell_by_hdr(Q, rowIdx, "R2_b_NAA_LW_diff>10Hz");
+    r4e  = get_cell_by_hdr(Q, rowIdx, "R4_e_linewidth>3SD");
+    r4f  = get_cell_by_hdr(Q, rowIdx, "R4_f_shift>3SD");
+    r4g  = get_cell_by_hdr(Q, rowIdx, "R4_g_static_phase>3SD");
+    r4h  = get_cell_by_hdr(Q, rowIdx, "R4_h_linear_phase>3SD");
+
+    coreFail = any(strcmpi([r1a, r1b, r2a], "Fail"));
+    visFail  = any(strcmpi([pre, fit], "Fail"));
+    outFail  = any(strcmpi([r2b, r4e, r4f, r4g, r4h], "Fail"));
+    anyFilled = any(strlength([pre, fit, r1a, r1b, r2a, r2b, r4e, r4f, r4g, r4h]) > 0);
+
+    if coreFail && visFail
+        d = "Fail";
+    elseif coreFail || visFail
+        d = "Needs attention";
+    elseif outFail
+        d = "Outlier";
+    elseif anyFilled
+        d = "Pass";
+    else
+        d = "";
+    end
+end
+
+function v = get_cell_by_hdr(T, rowIdx, colName)
+    v = "";
+    c = find(T.hdr == colName, 1);
+    if ~isempty(c), v = T.data(rowIdx, c); end
+end
+
+function s = worse_status(a, b)
+    rank = ["ok", "outlier", "excluded"];
+    s = rank(max(find(rank == a, 1), find(rank == b, 1)));
+end
+
+function [s, note] = metab_qc_status(M, id, names, fullStatus, failStatus)
+    s = "ok"; note = "";
+    if isempty(M), return; end
+    k = find(M.ids == id, 1);
+    if isempty(k), return; end
+    col = "";
+    for nm = names
+        c = find(M.hdr == nm + " R3_b", 1);
+        if isempty(c) && endsWith(nm, "+")
+            c = find(startsWith(M.hdr, nm) & endsWith(M.hdr, " R3_b"), 1);
+        end
+        if ~isempty(c)
+            col = extractBefore(M.hdr(c), strlength(M.hdr(c)) - strlength(" R3_b") + 1);
+            break;
+        end
+    end
+    full = table_value(M, id, "metab_qc_status");
+    r3 = ""; r4 = "";
+    if col ~= ""
+        r3 = table_value(M, id, col + " R3_b");
+        r4 = table_value(M, id, col + " R4_a");
+    end
+    if strcmpi(full, "Fully excluded")
+        s = fullStatus; note = "fully excluded";
+    elseif strcmpi(r3, "Fail")
+        s = failStatus; note = col + " R3_b Fail";
+    elseif strcmpi(r4, "Outlier")
+        s = "outlier"; note = col + " R4_a Outlier";
+    end
+end
+
+function [ratioVal, h2oVal] = read_conc_values(filePath, numerNames, denomNames)
+    ratioVal = NaN;
+    h2oVal   = NaN;
+    if ~isfile(filePath), return; end
+    C = readcell(filePath);
+    if size(C, 1) < 3, return; end
+    hdr2 = string(C(2, :));
+    col = find(strcmpi(hdr2, "molality"), 1);
+    if isempty(col), col = min(4, size(C, 2)); end
+    names = string(C(3:end, 1));
+    vals = nan(numel(names), 1);
+    for k = 1:numel(names)
+        vals(k) = to_double(C{k + 2, col});
+    end
+    num = pick_metab(names, vals, numerNames);
+    den = pick_metab(names, vals, denomNames);
+    h2oVal = num;
+    if ~isnan(num) && ~isnan(den) && den ~= 0
+        ratioVal = num / den;
+    end
+end
+
+function v = pick_metab(names, vals, candidates)
+    v = NaN;
+    for c = candidates
+        k = find(strcmpi(names, c), 1);
+        if isempty(k) && endsWith(c, "+")
+            k = find(startsWith(names, c, 'IgnoreCase', true), 1);
+        end
+        if ~isempty(k) && ~isnan(vals(k))
+            v = vals(k);
+            return;
+        end
+    end
+end
+
+function v = read_qc_metab_val(M, id, names, suffix)
+    v = NaN;
+    for nm = names
+        s = table_value(M, id, nm + suffix);
+        if s == "" && endsWith(nm, "+")
+            c = find(startsWith(M.hdr, nm) & endsWith(M.hdr, suffix), 1);
+            if ~isempty(c), s = table_value(M, id, M.hdr(c)); end
+        end
+        if s ~= ""
+            v = str2double(s);
+            return;
+        end
+    end
+end
+
+function qc = read_qc_workbook(qcFile)
+    qc = struct('scanTable', [], 'metrics', [], 'diff', [], 'off', []);
+    if strlength(string(qcFile)) == 0 || ~isfile(qcFile)
+        return;
+    end
+    if endsWith(lower(string(qcFile)), ".csv")
+        sh = csv_to_sheet(qcFile);
+        qc.scanTable = sheet_to_table(sh, 1);
+        return;
+    end
+    sheets = read_xlsx_xml(qcFile);
+    if isfield(sheets, 'QC'),               qc.scanTable = sheet_to_table(sheets.QC, 1); end
+    if isfield(sheets, 'QC_metrics'),       qc.metrics   = sheet_to_table(sheets.QC_metrics, 1); end
+    if isfield(sheets, 'Metabolites_diff'), qc.diff      = sheet_to_table(sheets.Metabolites_diff, 2); end
+    if isfield(sheets, 'Metabolites_off'),  qc.off       = sheet_to_table(sheets.Metabolites_off, 2); end
+end
+
+function sheets = read_xlsx_xml(xlsxFile)
+    tmp = tempname;
+    mkdir(tmp);
+    cleanupTmp = onCleanup(@() rmdir(tmp, 's'));
+    unzip(xlsxFile, tmp);
+
+    wbXml  = fileread(fullfile(tmp, 'xl', 'workbook.xml'));
+    relXml = fileread(fullfile(tmp, 'xl', '_rels', 'workbook.xml.rels'));
+
+    ssFile = fullfile(tmp, 'xl', 'sharedStrings.xml');
+    shared = strings(0, 1);
+    if isfile(ssFile)
+        ssXml = fileread(ssFile);
+        si = regexp(ssXml, '<si>(.*?)</si>', 'tokens');
+        shared = strings(numel(si), 1);
+        for k = 1:numel(si)
+            t = regexp(si{k}{1}, '<t[^>]*>(.*?)</t>', 'tokens');
+            shared(k) = xml_unescape(strjoin(cellfun(@(x) string(x{1}), t), ""));
+        end
+    end
+
+    sheets = struct();
+    tags = regexp(wbXml, '<sheet [^>]*>', 'match');
+    for s = 1:numel(tags)
+        name = string(regexp(tags{s}, 'name="([^"]+)"', 'tokens', 'once'));
+        rid  = string(regexp(tags{s}, 'r:id="([^"]+)"', 'tokens', 'once'));
+        rel  = regexp(relXml, '<Relationship [^>]*Id="' + rid + '"[^>]*>', 'match', 'once');
+        target = string(regexp(rel, 'Target="([^"]+)"', 'tokens', 'once'));
+        target = regexprep(target, '^/?xl/', '');
+        xml = fileread(fullfile(tmp, 'xl', char(target)));
+
+        cells = regexp(xml, '<c r="([A-Z]+)(\d+)"((?:[^>]*?[^/>])?)>(.*?)</c>', 'tokens');
+        empty = regexp(xml, '<c r="([A-Z]+)(\d+)"([^>]*?)/>', 'tokens');
+        for k = 1:numel(empty), empty{k}{4} = ''; end
+        cells = [cells, empty]; %#ok<AGROW>
+
+        nc = numel(cells);
+        row = zeros(nc, 1); col = zeros(nc, 1);
+        value = strings(nc, 1); formula = strings(nc, 1);
+        for k = 1:nc
+            col(k) = col_index(cells{k}{1});
+            row(k) = str2double(cells{k}{2});
+            attrs  = cells{k}{3};
+            inner  = string(cells{k}{4});
+            f = regexp(inner, '<f[^>]*>(.*?)</f>', 'tokens', 'once');
+            if ~isempty(f), formula(k) = xml_unescape(string(f{1})); end
+            v = regexp(inner, '<v>(.*?)</v>', 'tokens', 'once');
+            if ~isempty(v)
+                val = xml_unescape(string(v{1}));
+                if contains(attrs, 't="s"')
+                    idx = str2double(val) + 1;
+                    if idx >= 1 && idx <= numel(shared), val = shared(idx); end
+                end
+                value(k) = val;
+            else
+                is = regexp(inner, '<is>.*?<t[^>]*>(.*?)</t>.*?</is>', 'tokens', 'once');
+                if ~isempty(is), value(k) = xml_unescape(string(is{1})); end
+            end
+        end
+        fld = matlab.lang.makeValidName(char(name));
+        sheets.(fld) = struct('row', row, 'col', col, 'value', value, 'formula', formula);
+    end
+end
+
+function sh = csv_to_sheet(file)
+    C = readcell(file, 'Delimiter', ',');
+    [nr, nc] = size(C);
+    row = zeros(nr * nc, 1); col = row;
+    value = strings(nr * nc, 1); formula = strings(nr * nc, 1);
+    k = 0;
+    for r = 1:nr
+        for c = 1:nc
+            k = k + 1; row(k) = r; col(k) = c;
+            v = C{r, c};
+            if isa(v, 'missing') || ((isnumeric(v) || isstring(v)) && isscalar(v) && ismissing(v)) || ...
+                    (isnumeric(v) && isscalar(v) && isnan(v))
+                value(k) = "";
+            else
+                value(k) = string(v);
+            end
+        end
+    end
+    sh = struct('row', row, 'col', col, 'value', value, 'formula', formula);
+end
+
+function T = sheet_to_table(sh, headerRow)
+    cols = sort(sh.col(sh.row == headerRow));
+    hdr = strings(numel(cols), 1);
+    for k = 1:numel(cols)
+        hdr(k) = cell_str(sh, headerRow, cols(k));
+    end
+    rows = sort(unique(sh.row(sh.row > headerRow)));
+    T = struct('hdr', hdr, 'cols', cols, 'ids', strings(0, 1), 'data', strings(0, numel(cols)));
+    idCol = find(hdr == "scan_id", 1);
+    if isempty(idCol), return; end
+    for r = rows'
+        id = cell_str(sh, r, cols(idCol));
+        if id == "", continue; end
+        vals = strings(1, numel(cols));
+        for k = 1:numel(cols)
+            vals(k) = cell_str(sh, r, cols(k));
+        end
+        T.ids(end+1, 1) = id;
+        T.data(end+1, :) = vals;
+    end
+end
+
+function s = cell_str(sh, r, c)
+    k = find(sh.row == r & sh.col == c, 1);
+    if isempty(k) || ismissing(sh.value(k)), s = ""; else, s = strtrim(sh.value(k)); end
+end
+
+function v = table_value(T, id, name)
+    v = "";
+    if isempty(T), return; end
+    k = find(T.ids == id, 1);
+    c = find(T.hdr == name, 1);
+    if ~isempty(k) && ~isempty(c), v = T.data(k, c); end
+end
+
+function h = pick_header(hdrs, candidates)
+    h = "";
+    for c = candidates
+        k = find(strcmpi(hdrs, c), 1);
+        if ~isempty(k), h = hdrs(k); return; end
+    end
+end
+
+function c = col_index(letters)
+    c = 0;
+    for k = 1:numel(letters)
+        c = c * 26 + (double(letters(k)) - double('A') + 1);
+    end
+end
+
+function s = xml_unescape(s)
+    s = replace(s, ["&amp;", "&lt;", "&gt;", "&quot;", "&apos;"], ["&", "<", ">", '"', "'"]);
+end
+
+function ent = bids_entities(id)
+    ent = struct('sub', "", 'ses', "", 'acq', "");
+    parts = split(string(id), "_");
+    for p = parts'
+        kv = split(p, "-");
+        if numel(kv) >= 2 && isfield(ent, char(kv(1)))
+            ent.(char(kv(1))) = strjoin(kv(2:end), "-");
+        end
+    end
+    if ent.sub == "", ent.sub = parse_subject_id(id); end
+end
+
+% --- BOLD & Behavioral loaders --------------------------------------------
+
+function [boldLong, maskInfo] = load_bold_sources(boldSources, conPattern, roiMasks)
+    nMasks = size(roiMasks, 1);
+    maskVols = cell(1, nMasks);
+    maskInfos = cell(1, nMasks);
+    maskNvox = zeros(1, nMasks);
+    for k = 1:nMasks
+        maskInfos{k} = niftiinfo(roiMasks{k,2});
+        maskVols{k}  = double(niftiread(maskInfos{k})) > 0;
+        maskNvox(k)  = nnz(maskVols{k});
+        if maskNvox(k) == 0
+            error('ROI mask has zero positive voxels: %s', roiMasks{k,2});
+        end
+    end
+
+    resampledCache = containers.Map('KeyType', 'char', 'ValueType', 'any');
+    rows = {};
+    for i = 1:size(boldSources, 1)
+        sesName = string(boldSources{i,1});
+        sesDir  = char(boldSources{i,2});
+        d = dir(fullfile(sesDir, conPattern));
+        d = d(~[d.isdir]);
+        if isempty(d)
+            error('No contrast files matching "%s" in %s', conPattern, sesDir);
+        end
+        for f = 1:numel(d)
+            fp = fullfile(d(f).folder, d(f).name);
+            subId = parse_subject_id(string(d(f).name));
+            cInfo = niftiinfo(fp);
+            cVol  = double(niftiread(cInfo));
+
+            gridKey = sprintf('%s_%s', mat2str(size(cVol)), mat2str(round(cInfo.Transform.T(:)', 4)));
+            if ~isKey(resampledCache, gridKey)
+                mGrid = cell(1, nMasks);
+                for k = 1:nMasks
+                    mGrid{k} = align_mask_to_volume(maskVols{k}, maskInfos{k}, size(cVol), cInfo);
+                end
+                resampledCache(gridKey) = mGrid;
+            end
+            mGrid = resampledCache(gridKey);
+
+            vals = nan(1, nMasks);
+            for k = 1:nMasks
+                x = cVol(mGrid{k});
+                x = x(~isnan(x));
+                if ~isempty(x), vals(k) = mean(x); end
+            end
+            rows(end+1, :) = [{subId, sesName}, num2cell(vals)]; %#ok<AGROW>
+        end
+    end
+
+    colNames = ['subject', 'session', cellstr("bold_" + string(roiMasks(:,1))')];
+    boldLong = cell2table(rows, 'VariableNames', colNames);
+    boldLong.subject = string(boldLong.subject);
+    boldLong.session = string(boldLong.session);
+    for k = 1:nMasks
+        boldLong.("bold_" + string(roiMasks{k,1})) = double(boldLong.("bold_" + string(roiMasks{k,1})));
+    end
+    boldLong = aggregate_duplicates(boldLong, "bold_" + string(roiMasks(:,1))');
+    maskInfo = struct('names', string(roiMasks(:,1)), 'nvox', maskNvox);
+end
+
+function maskAligned = align_mask_to_volume(maskVol, maskInfo, targetSize, targetInfo)
+    if isequal(size(maskVol), targetSize)
+        maskAligned = maskVol;
+        return;
+    end
+    [ii, jj, kk] = ndgrid(0:targetSize(1)-1, 0:targetSize(2)-1, 0:targetSize(3)-1);
+    M = targetInfo.Transform.T / maskInfo.Transform.T;
+    coords = [ii(:), jj(:), kk(:), ones(numel(ii), 1)] * M;
+    mi = round(coords(:,1)) + 1;
+    mj = round(coords(:,2)) + 1;
+    mk = round(coords(:,3)) + 1;
+    msz = size(maskVol);
+    inBounds = mi >= 1 & mi <= msz(1) & mj >= 1 & mj <= msz(2) & mk >= 1 & mk <= msz(3);
+    maskAligned = false(targetSize);
+    linIdx = sub2ind(msz, mi(inBounds), mj(inBounds), mk(inBounds));
+    maskAligned(inBounds) = maskVol(linIdx);
+end
+
+function behLong = load_behavioral_sources(behSources, sessionRules, behMetrics)
+    rows = {};
+    for i = 1:size(behSources, 1)
+        sesName = string(behSources{i,1});
+        tblFile = resolve_behavioral_file(char(behSources{i,2}));
+        T = readtable(tblFile, 'VariableNamingRule', 'preserve');
+
+        idCol = find_column(T, {'run_id', 'subject', 'sub', 'participant_id', 'id'});
+        if isempty(idCol), error('No run_id/subject column found in %s', tblFile); end
+        rawIds = string(T.(idCol));
+
+        metricCols = cell(1, size(behMetrics, 1));
+        for m = 1:size(behMetrics, 1)
+            colName = find_column(T, {behMetrics{m,2}, behMetrics{m,1}});
+            if isempty(colName), error('Column "%s" not found in %s', behMetrics{m,2}, tblFile); end
+            metricCols{m} = colName;
+        end
+
+        for r = 1:height(T)
+            rid = strtrim(rawIds(r));
+            if strlength(rid) == 0 || ismissing(rid), continue; end
+            if ~isempty(sessionRules)
+                matchedSes = match_rules(rid, sessionRules);
+                if strlength(matchedSes) == 0 || matchedSes ~= sesName, continue; end
+            end
+            subId = parse_subject_id(rid);
+            vals = nan(1, size(behMetrics, 1));
+            for m = 1:size(behMetrics, 1)
+                vals(m) = to_double(T.(metricCols{m})(r));
+            end
+            rows(end+1, :) = [{subId, sesName}, num2cell(vals)]; %#ok<AGROW>
+        end
+    end
+    if isempty(rows)
+        error('No behavioral rows loaded. Check BEH_SOURCES and BEH_SESSION_RULES.');
+    end
+    colNames = ['subject', 'session', cellstr(string(behMetrics(:,1))')];
+    behLong = cell2table(rows, 'VariableNames', colNames);
+    behLong.subject = string(behLong.subject);
+    behLong.session = string(behLong.session);
+    for m = 1:size(behMetrics, 1)
+        behLong.(behMetrics{m,1}) = double(behLong.(behMetrics{m,1}));
+    end
+    behLong = aggregate_duplicates(behLong, string(behMetrics(:,1))');
+end
+
+function tblFile = resolve_behavioral_file(srcPath)
+    if isfile(srcPath), tblFile = srcPath; return; end
+    if isfolder(srcPath)
+        cands = {fullfile(srcPath, 'run_summary.csv'), fullfile(srcPath, 'run_summary.xlsx')};
+        for c = 1:numel(cands)
+            if isfile(cands{c}), tblFile = cands{c}; return; end
+        end
+    end
+    error('Behavioral file not found (expected run_summary.csv/.xlsx): %s', srcPath);
+end
+
+function condMap = resolve_ses2_condition(subjects, designFile, boldSources, conPattern, ...
+        activePreDir, shamPreDir, mrsScans, condActive, condControl)
+    condMap = containers.Map('KeyType', 'char', 'ValueType', 'char');
+
+    % Option A: DESIGN_FILE
+    if strlength(string(designFile)) > 0
+        D = readtable(designFile, 'VariableNamingRule', 'preserve');
+        subCol = find_column(D, {'subject', 'sub', 'participant_id', 'id'});
+        cndCol = find_column(D, {'ses2_condition', 'condition_ses2', 'session2_condition', 'sequence', 'condition'});
+        if isempty(subCol) || isempty(cndCol)
+            error('DESIGN_FILE must contain subject and ses2_condition columns.');
+        end
+        for r = 1:height(D)
+            s = parse_subject_id(string(D.(subCol)(r)));
+            c = lower(strtrim(string(D.(cndCol)(r))));
+            if startsWith(c, lower(string(condActive))) || contains(c, "stim-first")
+                condMap(char(s)) = char(condActive);
+            elseif startsWith(c, lower(string(condControl))) || contains(c, "sham-first")
+                condMap(char(s)) = char(condControl);
+            end
+        end
+        return;
+    end
+
+    % Option B: compare chronological first BOLD folder against ACTIVE_PRE_DIR / SHAM_PRE_DIR
+    if strlength(string(activePreDir)) > 0 && strlength(string(shamPreDir)) > 0 && ...
+            isfolder(activePreDir) && isfolder(shamPreDir)
+        ses2Dir = char(boldSources{1,2});
+        for i = 1:numel(subjects)
+            s = subjects(i);
+            fSes2 = find_subject_nifti(ses2Dir, conPattern, s);
+            if isempty(fSes2), continue; end
+            vSes2 = double(niftiread(fSes2));
+            dAct = inf; dSham = inf;
+            fAct = find_subject_nifti(activePreDir, conPattern, s);
+            if ~isempty(fAct)
+                vAct = double(niftiread(fAct));
+                if isequal(size(vAct), size(vSes2))
+                    m = ~isnan(vSes2) & ~isnan(vAct);
+                    dAct = max(abs(vSes2(m) - vAct(m)));
+                end
+            end
+            fSham = find_subject_nifti(shamPreDir, conPattern, s);
+            if ~isempty(fSham)
+                vSham = double(niftiread(fSham));
+                if isequal(size(vSham), size(vSes2))
+                    m = ~isnan(vSes2) & ~isnan(vSham);
+                    dSham = max(abs(vSes2(m) - vSham(m)));
+                end
+            end
+            if dAct < 1e-6 && dAct < dSham
+                condMap(char(s)) = char(condActive);
+            elseif dSham < 1e-6 && dSham < dAct
+                condMap(char(s)) = char(condControl);
+            end
+        end
+        return;
+    end
+
+    % Option C: infer from earliest baseline MRS scan condition
+    firstSes = string(boldSources{1,1});
+    for i = 1:numel(subjects)
+        s = subjects(i);
+        rows = mrsScans(mrsScans.subject == s & mrsScans.session == firstSes & strlength(mrsScans.condition) > 0, :);
+        if ~isempty(rows)
+            condMap(char(s)) = char(rows.condition(1));
+        end
+    end
+end
+
+function T = remap_behavioral_conditions(T, subjects, condMap, boldSources, condActive, condControl, behMetrics)
+    chrono = reshape(string(boldSources(:,1)), 1, []);
+    conds = [string(condActive), string(condControl)];
+    conds = conds(~ismember(conds, chrono));
+    isCond = ismember(T.session, conds);
+    drop = isCond & ~ismember(T.subject, subjects);
+    for r = reshape(find(isCond & ~drop), 1, [])
+        sub = char(T.subject(r));
+        if ~isKey(condMap, sub)
+            error(['Could not determine Session 2 condition for participant %s. ' ...
+                'Set DESIGN_FILE or ACTIVE_PRE_DIR/SHAM_PRE_DIR.'], sub);
+        end
+        if T.session(r) == string(condMap(sub))
+            T.session(r) = chrono(1);
+        else
+            T.session(r) = chrono(2);
+        end
+    end
+    T = T(~drop, :);
+    T = aggregate_duplicates(T, string(behMetrics(:,1))');
+end
+
+% --- Build merged long & participant baseline tables ----------------------
+
+function [longTbl, meanTbl, varLabels] = build_analysis_tables(mrsScans, boldLong, behLong, ...
+        subjects, voxels, clusters, maskInfo, behMetrics, exclOutliers)
+
+    varLabels = containers.Map('KeyType', 'char', 'ValueType', 'char');
+    for k = 1:numel(clusters)
+        c = char(clusters(k));
+        varLabels(['bold_' c]) = sprintf('%s BOLD (%d vox)', c, maskInfo.nvox(k));
+    end
+    for k = 1:numel(voxels)
+        v = char(voxels(k));
+        varLabels([v '_gaba_tCr'])    = [v ' GABA+/tCr'];
+        varLabels([v '_off_glx_tCr']) = [v ' OFF Glx/tCr'];
+        varLabels([v '_ratio_tCr'])   = [v ' Glx/GABA+'];
+        varLabels([v '_gaba_H2O'])    = [v ' GABA+/H2O'];
+        varLabels([v '_off_glx_H2O']) = [v ' OFF Glx/H2O'];
+        varLabels([v '_ratio_H2O'])   = [v ' Glx/GABA+ (H2O)'];
+    end
+    for k = 1:size(behMetrics, 1)
+        varLabels(char(behMetrics{k,1})) = char(behMetrics{k,3});
+    end
+
+    % Mask MRS values by QC status
+    M = mrsScans;
+    if ~isempty(voxels)
+        gabaBad = M.gaba_status == "excluded" | (exclOutliers & M.gaba_status == "outlier");
+        offBad  = M.gaba_status == "excluded" | M.off_status == "excluded" | ...
+                  (exclOutliers & (M.gaba_status == "outlier" | M.off_status == "outlier"));
+        M.gaba_tCr(gabaBad)    = NaN;
+        M.gaba_H2O(gabaBad)    = NaN;
+        M.off_glx_tCr(offBad)  = NaN;
+        M.off_glx_H2O(offBad)  = NaN;
+        M.ratio_tCr(gabaBad | offBad) = NaN;
+        M.ratio_H2O(gabaBad | offBad) = NaN;
+    end
+
+    % Pivot MRS to wide per (subject, session)
+    keys = unique([boldLong.subject + "|" + boldLong.session; ...
+                   behLong.subject  + "|" + behLong.session; ...
+                   M.subject        + "|" + M.session], 'stable');
+    parts = split(keys, "|");
+    longTbl = table(parts(:,1), parts(:,2), 'VariableNames', {'subject', 'session'});
+    longTbl = sortrows(longTbl, {'subject', 'session'});
+
+    mrsFields = {'gaba_tCr', 'off_glx_tCr', 'ratio_tCr', 'gaba_H2O', 'off_glx_H2O', 'ratio_H2O'};
+    for k = 1:numel(voxels)
+        v = voxels(k);
+        for f = 1:numel(mrsFields)
+            colName = char(v + "_" + mrsFields{f});
+            vals = nan(height(longTbl), 1);
+            for r = 1:height(longTbl)
+                sel = M.subject == longTbl.subject(r) & M.session == longTbl.session(r) & M.voxel == v;
+                if any(sel)
+                    x = M.(mrsFields{f})(sel);
+                    x = x(~isnan(x));
+                    if ~isempty(x), vals(r) = mean(x); end
+                end
+            end
+            longTbl.(colName) = vals;
+        end
+    end
+
+    % Join BOLD and behavioral columns
+    longTbl = outerjoin(longTbl, boldLong, 'Keys', {'subject', 'session'}, 'MergeKeys', true, 'Type', 'left');
+    longTbl = outerjoin(longTbl, behLong,  'Keys', {'subject', 'session'}, 'MergeKeys', true, 'Type', 'left');
+
+    % Average across available baseline sessions per participant
+    numVars = string(longTbl.Properties.VariableNames(3:end));
+    meanTbl = table(subjects, 'VariableNames', {'subject'});
+    for v = 1:numel(numVars)
+        col = nan(numel(subjects), 1);
+        for i = 1:numel(subjects)
+            x = longTbl.(numVars(v))(longTbl.subject == subjects(i));
+            x = x(~isnan(x));
+            if ~isempty(x), col(i) = mean(x); end
+        end
+        meanTbl.(numVars(v)) = col;
+    end
+end
+
+function vars = build_stability_varlist(voxels, clusters, behMetrics)
+    vars = reshape("bold_" + clusters, [], 1);
+    for k = 1:numel(voxels)
+        v = voxels(k);
+        vars = [vars; v + "_gaba_tCr"; v + "_off_glx_tCr"; v + "_ratio_tCr"]; %#ok<AGROW>
+    end
+    for k = 1:size(behMetrics, 1)
+        vars(end+1, 1) = string(behMetrics{k,1}); %#ok<AGROW>
+    end
+end
+
+% --- Statistics: stability, ICC(2,1), carryover, correlations -------------
+
+function stabTbl = run_stability_and_icc(longTbl, sessions, vars, varLabels)
+    rows = {};
+    if numel(sessions) < 2
+        stabTbl = table();
+        return;
+    end
+    s1 = sessions(1); s2 = sessions(2);
+    subs = unique(longTbl.subject, 'stable');
+
+    for v = 1:numel(vars)
+        vName = char(vars(v));
+        x1 = nan(numel(subs), 1);
+        x2 = nan(numel(subs), 1);
+        for i = 1:numel(subs)
+            r1 = longTbl.(vName)(longTbl.subject == subs(i) & longTbl.session == s1);
+            r2 = longTbl.(vName)(longTbl.subject == subs(i) & longTbl.session == s2);
+            if ~isempty(r1), x1(i) = r1(1); end
+            if ~isempty(r2), x2(i) = r2(1); end
+        end
+        ok = ~isnan(x1) & ~isnan(x2);
+        a = x1(ok); b = x2(ok);
+        nPairs = numel(a);
+        if nPairs < 3
+            rows(end+1, :) = {string(vName), string(varLabels(vName)), nPairs, ...
+                mean(x1,'omitnan'), std(x1,'omitnan'), mean(x2,'omitnan'), std(x2,'omitnan'), ...
+                NaN, NaN, NaN, NaN, NaN, NaN, NaN, NaN}; %#ok<AGROW>
+            continue;
+        end
+        [~, pT, ~, stT] = ttest(b, a);
+        [pW, ~, stW] = signrank(b, a);
+        [iccVal, iccLo, iccHi] = compute_icc21([a, b]);
+        rows(end+1, :) = { ...
+            string(vName), string(varLabels(vName)), nPairs, ...
+            mean(a), std(a), mean(b), std(b), ...
+            mean(b - a), stT.tstat, pT, stW.signedrank, pW, ...
+            iccVal, iccLo, iccHi ...
+        }; %#ok<AGROW>
+    end
+
+    stabTbl = cell2table(rows, 'VariableNames', { ...
+        'variable', 'label', 'n_paired', ...
+        'mean_ses1', 'sd_ses1', 'mean_ses2', 'sd_ses2', ...
+        'mean_diff_s2_minus_s1', 'paired_t', 'paired_t_p', ...
+        'wilcoxon_W', 'wilcoxon_p', 'icc21', 'icc21_ci_lo', 'icc21_ci_hi'});
+end
+
+function [icc, ciLo, ciHi] = compute_icc21(X)
+    % Single-measure ICC(2,1): two-way random effects, absolute agreement (McGraw & Wong 1996)
+    [n, k] = size(X);
+    gMean = mean(X(:));
+    rMean = mean(X, 2);
+    cMean = mean(X, 1);
+    MSR = k * sum((rMean - gMean) .^ 2) / (n - 1);
+    MSC = n * sum((cMean - gMean) .^ 2) / (k - 1);
+    MSE = sum(sum((X - rMean - cMean + gMean) .^ 2)) / ((n - 1) * (k - 1));
+
+    denom = MSR + (k - 1) * MSE + k * (MSC - MSE) / n;
+    if denom == 0
+        icc = NaN; ciLo = NaN; ciHi = NaN; return;
+    end
+    icc = (MSR - MSE) / denom;
+
+    % Approximate 95% CI (McGraw & Wong 1996, Table 4, ICC(A,1))
+    a = k * icc / (n * (1 - icc));
+    b = 1 + k * icc * (n - 1) / (n * (1 - icc));
+    vNum = (a * MSC + b * MSE) ^ 2;
+    vDen = ((a * MSC) ^ 2) / (k - 1) + ((b * MSE) ^ 2) / ((n - 1) * (k - 1));
+    v = vNum / vDen;
+    if ~isfinite(v) || v <= 0
+        ciLo = NaN; ciHi = NaN; return;
+    end
+    FL = finv(0.975, n - 1, v);
+    FU = finv(0.975, v, n - 1);
+    ciLo = n * (MSR - FL * MSE) / (FL * (k * MSC + (k * n - k - n) * MSE) + n * MSR);
+    ciHi = n * (FU * MSR - MSE) / (k * MSC + (k * n - k - n) * MSE + n * FU * MSR);
+end
+
+function carryTbl = run_carryover_tests(longTbl, carrySession, condMap, vars, varLabels, ...
+        condActive, condControl)
+    if isempty(condMap) || condMap.Count == 0
+        carryTbl = table(); return;
+    end
+    sesTbl = longTbl(longTbl.session == string(carrySession), :);
+    if isempty(sesTbl), carryTbl = table(); return; end
+
+    condCol = strings(height(sesTbl), 1);
+    for r = 1:height(sesTbl)
+        s = char(sesTbl.subject(r));
+        if isKey(condMap, s), condCol(r) = string(condMap(s)); end
+    end
+
+    rows = {};
+    for v = 1:numel(vars)
+        vName = char(vars(v));
+        xAct  = sesTbl.(vName)(condCol == string(condActive));
+        xSham = sesTbl.(vName)(condCol == string(condControl));
+        xAct  = xAct(~isnan(xAct));
+        xSham = xSham(~isnan(xSham));
+        if numel(xAct) < 2 || numel(xSham) < 2, continue; end
+        [pMW, ~, stMW] = ranksum(xAct, xSham, 'method', 'exact');
+        uStat = stMW.ranksum - numel(xAct) * (numel(xAct) + 1) / 2;
+        [~, pWelch, ~, stW] = ttest2(xAct, xSham, 'Vartype', 'unequal');
+        rows(end+1, :) = { ...
+            string(vName), string(varLabels(vName)), numel(xAct), numel(xSham), ...
+            mean(xAct), std(xAct), mean(xSham), std(xSham), ...
+            uStat, pMW, stW.tstat, stW.df, pWelch ...
+        }; %#ok<AGROW>
+    end
+    if isempty(rows), carryTbl = table(); return; end
+    carryTbl = cell2table(rows, 'VariableNames', { ...
+        'variable', 'label', 'n_active', 'n_sham', ...
+        'mean_active', 'sd_active', 'mean_sham', 'sd_sham', ...
+        'mw_U', 'mw_p', 'welch_t', 'welch_df', 'welch_p'});
+end
+
+function [T, looTbl] = run_bold_beh_correlations(meanTbl, roiMasks, behMetrics, ...
+        varLabels, nPerm, nBoot, alpha)
+    rows = {};
+    looRows = {};
+    zq = norminv([alpha / 2, 1 - alpha / 2]);
+    tiers = strings(0, 1);
+    for c = 1:size(roiMasks, 1)
+        cKey = string(roiMasks{c,1});
+        cField = char("bold_" + cKey);
+        cLab = string(varLabels(cField));
+        for b = 1:size(behMetrics, 1)
+            tField = char(behMetrics{b,1});
+            tLab = string(behMetrics{b,3});
+            [row, jkRows] = eval_pair(meanTbl, cField, tField, cKey, cLab, tLab, ...
+                false, nPerm, nBoot, zq, "BOLD-Behavior", true);
+            rows(end+1, :) = row; %#ok<AGROW>
+            looRows = [looRows; jkRows]; %#ok<AGROW>
+            tiers(end+1, 1) = string(roiMasks{c,3}); %#ok<AGROW>
+        end
+    end
+    T = corr_table(rows);
+    T = removevars(T, 'voxel');
+    T.Properties.VariableNames{strcmp(T.Properties.VariableNames, 'mrs_metric')} = 'cluster';
+    T = addvars(T, tiers, 'Before', 1, 'NewVariableNames', 'tier');
+    if any(tiers == "primary")
+        pPrimary = nan(height(T), 1);
+        isPrim = tiers == "primary";
+        pPrimary(isPrim) = holm_bonferroni(T.p_perm(isPrim));
+        k = find(strcmp(T.Properties.VariableNames, 'p_holm'), 1);
+        T = addvars(T, pPrimary, 'After', k, 'NewVariableNames', 'p_holm_primary');
+    end
+    looTbl = loo_table(looRows);
+end
+
+function T = corr_table(rows)
+    colNames = {'voxel', 'mrs_metric', 'outcome', 'n', ...
+        'spearman_rho', 'bca_ci_lo', 'bca_ci_hi', 'p_perm', 'p_holm', ...
+        'pearson_r', 'pearson_ci_lo', 'pearson_ci_hi', 'pearson_p', 'pearson_log_x', ...
+        'loo_rho_min', 'loo_rho_max', 'loo_p_min', 'loo_p_max', 'loo_most_influential'};
+    if isempty(rows)
+        T = table();
+    else
+        T = cell2table(rows, 'VariableNames', colNames);
+        T.p_holm = holm_bonferroni(T.p_perm);
+    end
+end
+
+function T = loo_table(rows)
+    if isempty(rows)
+        T = table();
+    else
+        T = cell2table(rows, 'VariableNames', { ...
+            'family', 'voxel', 'mrs_metric', 'outcome', 'dropped_subject', ...
+            'n_remaining', 'spearman_rho', 'spearman_p_analytic'});
+    end
+end
+
+function T = combine_families(a, b)
+    T = table();
+    if ~isempty(a), T = add_family_col(a, "MRS-BOLD"); end
+    if ~isempty(b), T = [T; add_family_col(b, "MRS-Behavior")]; end
+end
+
+function [boldTbl, behTbl, looTbl] = run_mrs_correlations(meanTbl, voxels, mrsMetrics, behMetrics, ...
+        varLabels, nPerm, nBoot, alpha, collectLOO, clusters, voxelLinks)
+    boldRows = {};
+    behRows  = {};
+    looRows  = {};
+    zq = norminv([alpha / 2, 1 - alpha / 2]);
+
+    for k = 1:numel(voxels)
+        v = voxels(k);
+        ci = find(voxelLinks == v, 1);
+        for m = 1:size(mrsMetrics, 1)
+            mField = char(v + "_" + mrsMetrics{m,1});
+            mLab   = string(mrsMetrics{m,2});
+            useLog = mrsMetrics{m,3};
+
+            % Family 2: MRS vs matching BOLD cluster (only linked clusters)
+            if ~isempty(ci)
+                bField = char("bold_" + clusters(ci));
+                bLab   = string(varLabels(bField));
+                [row, jkRows] = eval_pair(meanTbl, mField, bField, v, mLab, bLab, ...
+                    useLog, nPerm, nBoot, zq, "MRS-BOLD", collectLOO);
+                boldRows(end+1, :) = row; %#ok<AGROW>
+                if collectLOO, looRows = [looRows; jkRows]; end %#ok<AGROW>
+            end
+
+            % Family 3: MRS vs behavioral metrics
+            for b = 1:size(behMetrics, 1)
+                tField = char(behMetrics{b,1});
+                tLab   = string(behMetrics{b,3});
+                [row, jkRows] = eval_pair(meanTbl, mField, tField, v, mLab, tLab, ...
+                    useLog, nPerm, nBoot, zq, "MRS-Behavior", collectLOO);
+                behRows(end+1, :) = row; %#ok<AGROW>
+                if collectLOO, looRows = [looRows; jkRows]; end %#ok<AGROW>
+            end
+        end
+    end
+
+    boldTbl = corr_table(boldRows);
+    behTbl  = corr_table(behRows);
+    looTbl  = loo_table(looRows);
+end
+
+function [row, jkRows] = eval_pair(meanTbl, xCol, yCol, voxName, mLab, outLab, ...
+        useLog, nPerm, nBoot, zq, famName, collectLOO)
+    xAll = meanTbl.(xCol);
+    yAll = meanTbl.(yCol);
+    ok   = ~isnan(xAll) & ~isnan(yAll);
+    x    = xAll(ok);
+    y    = yAll(ok);
+    subs = meanTbl.subject(ok);
+    n    = numel(x);
+    jkRows = {};
+
+    if n < 4
+        row = {voxName, mLab, outLab, n, NaN, NaN, NaN, NaN, NaN, ...
+               NaN, NaN, NaN, NaN, useLog, NaN, NaN, NaN, NaN, ""};
+        return;
+    end
+
+    rx = tiedrank(x);
+    ry = tiedrank(y);
+    rhoObs = pearson_vec(rx, ry);
+
+    rxC = rx - mean(rx);
+    ryC = ry - mean(ry);
+    denom = sqrt(sum(rxC .^ 2) * sum(ryC .^ 2));
+    if denom == 0
+        pPerm = 1.0;
+    else
+        [~, P] = sort(rand(n, nPerm), 1);
+        permRhos = (rxC' * ryC(P))' / denom;
+        pPerm = (sum(abs(permRhos) >= abs(rhoObs) - 1e-12) + 1) / (nPerm + 1);
+    end
+
+    idx = randi(n, n, nBoot);
+    bs = spearman_cols(x(idx), y(idx));
+    bs = bs(~isnan(bs));
+
+    jkRho = nan(n, 1);
+    jkP   = nan(n, 1);
+    for i = 1:n
+        keep = true(n, 1); keep(i) = false;
+        [jkRho(i), jkP(i)] = corr(x(keep), y(keep), 'Type', 'Spearman');
+        if collectLOO
+            jkRows(end+1, :) = {famName, voxName, mLab, outLab, subs(i), n - 1, jkRho(i), jkP(i)}; %#ok<AGROW>
+        end
+    end
+
+    if isempty(bs)
+        ciLo = NaN; ciHi = NaN;
+    else
+        propLess = mean(bs < rhoObs) + 0.5 * mean(bs == rhoObs);
+        propLess = min(max(propLess, 1 / (2 * numel(bs))), 1 - 1 / (2 * numel(bs)));
+        z0 = norminv(propLess);
+        d = mean(jkRho) - jkRho;
+        d2 = sum(d .^ 2);
+        if d2 > 0, a = sum(d .^ 3) / (6 * (d2 ^ 1.5)); else, a = 0; end
+        adj = normcdf(z0 + (z0 + zq) ./ (1 - a * (z0 + zq)));
+        adj = min(max(adj, 0), 1);
+        ci = quantile(bs, adj);
+        ciLo = ci(1); ciHi = ci(2);
+    end
+
+    xp = x;
+    if useLog, xp = log(x); end
+    [rPear, pPear] = corr(xp, y, 'Type', 'Pearson');
+    if n > 3 && abs(rPear) < 1
+        zP = atanh(rPear); seP = 1 / sqrt(n - 3);
+        pCiLo = tanh(zP + zq(1) * seP);
+        pCiHi = tanh(zP + zq(2) * seP);
+    else
+        pCiLo = NaN; pCiHi = NaN;
+    end
+
+    [~, maxIdx] = max(abs(jkRho - rhoObs));
+    row = {voxName, mLab, outLab, n, ...
+        rhoObs, ciLo, ciHi, pPerm, NaN, ...
+        rPear, pCiLo, pCiHi, pPear, useLog, ...
+        min(jkRho), max(jkRho), min(jkP), max(jkP), subs(maxIdx)};
+end
+
+function T = add_family_col(T, famName)
+    T = addvars(T, repmat(string(famName), height(T), 1), 'Before', 1, 'NewVariableNames', 'family');
+end
+
+function r = pearson_vec(x, y)
+    xc = x - mean(x); yc = y - mean(y);
+    d = sqrt(sum(xc .^ 2) * sum(yc .^ 2));
+    if d == 0, r = NaN; else, r = sum(xc .* yc) / d; end
+end
+
+function rs = spearman_cols(X, Y)
+    [n, B] = size(X);
+    RX = tiedrank_cols(X);
+    RY = tiedrank_cols(Y);
+    RX = RX - mean(RX, 1);
+    RY = RY - mean(RY, 1);
+    num = sum(RX .* RY, 1);
+    den = sqrt(sum(RX .^ 2, 1) .* sum(RY .^ 2, 1));
+    rs = nan(B, 1);
+    ok = den > 0;
+    rs(ok) = (num(ok) ./ den(ok))';
+    if n < 2, rs(:) = NaN; end
+end
+
+function R = tiedrank_cols(M)
+    [n, B] = size(M);
+    [S, ord] = sort(M, 1);
+    baseRanks = (1:n)';
+    R = zeros(n, B);
+    hasTies = any(diff(S, 1, 1) == 0, 1);
+    noTieCols = find(~hasTies);
+    if ~isempty(noTieCols)
+        linIdx = ord(:, noTieCols) + (noTieCols - 1) * n;
+        R(linIdx) = repmat(baseRanks, 1, numel(noTieCols));
+    end
+    tieCols = find(hasTies);
+    for idx = 1:numel(tieCols)
+        j = tieCols(idx);
+        R(:, j) = tiedrank(M(:, j));
+    end
+end
+
+function pAdj = holm_bonferroni(p)
+    p = double(p(:));
+    m = numel(p);
+    pAdj = nan(m, 1);
+    valid = find(~isnan(p));
+    if isempty(valid), return; end
+    pv = p(valid);
+    mv = numel(pv);
+    [pSort, ord] = sort(pv);
+    adjSort = zeros(mv, 1);
+    for i = 1:mv
+        adjSort(i) = (mv - i + 1) * pSort(i);
+    end
+    adjSort = min(cummax(adjSort), 1.0);
+    pvAdj = zeros(mv, 1);
+    pvAdj(ord) = adjSort;
+    pAdj(valid) = pvAdj;
+end
+
+% --- Generic utility functions --------------------------------------------
+
+function subs = filter_subject_list(subs, incSubs, excSubs, prefix)
+    if strlength(string(prefix)) > 0
+        subs = subs(startsWith(subs, string(prefix)));
+    end
+    if ~isempty(incSubs)
+        incNorm = arrayfun(@parse_subject_id, string(incSubs));
+        subs = subs(ismember(subs, incNorm));
+    end
+    if ~isempty(excSubs)
+        excNorm = arrayfun(@parse_subject_id, string(excSubs));
+        subs = subs(~ismember(subs, excNorm));
+    end
+end
+
+function T = aggregate_duplicates(T, numVars)
+    keys = T.subject + "|" + T.session;
+    [uKeys, ~, grp] = unique(keys, 'stable');
+    if numel(uKeys) == height(T), return; end
+    nG = numel(uKeys);
+    parts = split(uKeys, "|");
+    out = table(parts(:,1), parts(:,2), 'VariableNames', {'subject', 'session'});
+    for v = 1:numel(numVars)
+        vals = nan(nG, 1);
+        col = T.(numVars(v));
+        for g = 1:nG
+            x = col(grp == g); x = x(~isnan(x));
+            if ~isempty(x), vals(g) = mean(x); end
+        end
+        out.(numVars(v)) = vals;
+    end
+    T = out;
+end
+
+function colName = find_column(T, candidates)
+    vars = string(T.Properties.VariableNames);
+    varsLow = lower(vars);
+    colName = '';
+    for i = 1:numel(candidates)
+        idx = find(varsLow == lower(string(candidates{i})), 1);
+        if ~isempty(idx), colName = char(vars(idx)); return; end
+    end
+end
+
+function subId = parse_subject_id(rawStr)
+    s = char(strtrim(string(rawStr)));
+    tok = regexp(s, 'sub-([A-Za-z0-9]+)', 'tokens', 'once');
+    if ~isempty(tok), subId = string(tok{1}); return; end
+    [~, stem] = fileparts(s);
+    if endsWith(stem, '.nii')
+        stem = extractBefore(stem, strlength(stem) - 3);
+    end
+    parts = split(string(stem), '_');
+    subId = parts(1);
+end
+
+function val = match_rules(strVal, rules)
+    val = "";
+    s = char(string(strVal));
+    for i = 1:size(rules, 1)
+        pat = ['^' regexptranslate('wildcard', char(rules{i,1})) '$'];
+        if ~isempty(regexpi(s, pat, 'once'))
+            val = string(rules{i,2}); return;
+        end
+    end
+end
+
+function fp = find_subject_nifti(folderPath, conPattern, subId)
+    fp = '';
+    d = dir(fullfile(folderPath, conPattern));
+    d = d(~[d.isdir]);
+    for i = 1:numel(d)
+        if parse_subject_id(string(d(i).name)) == subId
+            fp = fullfile(d(i).folder, d(i).name); return;
+        end
+    end
+end
+
+function x = to_double(v)
+    if isnumeric(v)
+        x = double(v);
+    elseif iscell(v)
+        x = str2double(string(v{1}));
+    else
+        x = str2double(string(v));
+    end
+end
+
+function vec = to_double_vec(col)
+    if isnumeric(col)
+        vec = double(col);
+    else
+        vec = str2double(string(col));
+    end
+end
+
+% --- Report formatting ----------------------------------------------------
+
+function txt = format_report(subjects, sessions, voxels, roiMasks, maskInfo, useMRS, mrsScans, ...
+        stabTbl, carryTbl, corrBoldBeh, corrBold, corrBeh, robOutBold, robOutBeh, robH2OBold, robH2OBeh, ...
+        carrySession, condActive, condControl, nPerm, nBoot, alpha, seed, exclOffLw, offSd)
+
+    lines = {};
+    lines{end+1} = '========================================================================';
+    lines{end+1} = 'BASELINE BOLD, MRS AND TAPPING CORRELATION REPORT';
+    lines{end+1} = '========================================================================';
+    lines{end+1} = sprintf('Participants included : n = %d (%s)', numel(subjects), strjoin(cellstr(subjects), ', '));
+    lines{end+1} = sprintf('Baseline sessions     : %s', strjoin(cellstr(sessions), ', '));
+    lines{end+1} = sprintf('Permutations / BCa    : %d / %d (%.0f%% CI, seed = %d)', nPerm, nBoot, (1-alpha)*100, seed);
+    if useMRS
+        lines{end+1} = sprintf('OFF lw/phase rule     : %s (> mean +/- %.0f SD)', string(exclOffLw), offSd);
+    else
+        lines{end+1} = 'MRS analyses          : skipped (MRS_FIT_DIR is empty)';
+    end
+    lines{end+1} = '';
+    lines{end+1} = '--- BOLD CLUSTERS ---';
+    for k = 1:size(roiMasks, 1)
+        tier = char(roiMasks{k,3});
+        link = char(roiMasks{k,4});
+        if isempty(tier), tier = '-'; end
+        if isempty(link), link = '-'; end
+        lines{end+1} = sprintf('  %-12s %4d voxels   tier: %-9s   MRS voxel: %s', ...
+            char(roiMasks{k,1}), maskInfo.nvox(k), tier, link);
+    end
+    lines{end+1} = '';
+
+    if useMRS
+        lines{end+1} = '--- MRS BASELINE QC SUMMARY ---';
+        for k = 1:numel(voxels)
+            v = voxels(k);
+            sub = mrsScans(mrsScans.voxel == v, :);
+            nFail = sum(sub.gaba_status == "excluded");
+            nOffOnly = sum(sub.gaba_status ~= "excluded" & sub.off_status == "excluded");
+            nOut = sum(sub.gaba_status == "outlier" | sub.off_status == "outlier");
+            lines{end+1} = sprintf('  %-8s %d baseline scans | %d failed | %d OFF-only lw/phase excl | %d outliers', ...
+                char(v), height(sub), nFail, nOffOnly, nOut);
+        end
+        lines{end+1} = '';
+    end
+
+    lines{end+1} = '--- BASELINE STABILITY & TEST-RETEST RELIABILITY (ICC(2,1)) ---';
+    if isempty(stabTbl)
+        lines{end+1} = '  Skipped (fewer than 2 baseline sessions).';
+    else
+        lines{end+1} = sprintf('  %-26s  n   Mean(S1)   Mean(S2)   Paired t (p)       Wilcoxon p   ICC(2,1) [95%% CI]', 'Variable');
+        for r = 1:height(stabTbl)
+            lines{end+1} = sprintf('  %-26s %2d  %9.4f  %9.4f  %6.3f (p=%.4f)     %.4f      %+.3f [%+.3f, %+.3f]', ...
+                char(stabTbl.label(r)), stabTbl.n_paired(r), stabTbl.mean_ses1(r), stabTbl.mean_ses2(r), ...
+                stabTbl.paired_t(r), stabTbl.paired_t_p(r), stabTbl.wilcoxon_p(r), ...
+                stabTbl.icc21(r), stabTbl.icc21_ci_lo(r), stabTbl.icc21_ci_hi(r));
+        end
+    end
+    lines{end+1} = '';
+
+    lines{end+1} = sprintf('--- CARRYOVER CHECK (%s baseline: Session 2 %s vs %s) ---', ...
+        char(carrySession), char(condActive), char(condControl));
+    if isempty(carryTbl)
+        lines{end+1} = '  Skipped (no Session 2 condition assignment available).';
+    else
+        lines{end+1} = sprintf('  %-26s  n(%s/%s)  Mean(%s)   Mean(%s)    MW U    MW p    Welch t   Welch p', ...
+            'Variable', char(condActive), char(condControl), char(condActive), char(condControl));
+        for r = 1:height(carryTbl)
+            lines{end+1} = sprintf('  %-26s   %2d / %2d  %9.4f  %9.4f  %6.1f  %.4f   %7.3f    %.4f', ...
+                char(carryTbl.label(r)), carryTbl.n_active(r), carryTbl.n_sham(r), ...
+                carryTbl.mean_active(r), carryTbl.mean_sham(r), ...
+                carryTbl.mw_U(r), carryTbl.mw_p(r), carryTbl.welch_t(r), carryTbl.welch_p(r));
+        end
+    end
+    lines{end+1} = '';
+
+    lines = [lines, format_bold_beh_block(corrBoldBeh)];
+    if useMRS
+        lines = [lines, format_corr_block(sprintf('FAMILY 2: MRS vs MATCHING BOLD CLUSTER (Holm across %d tests)', height(corrBold)), corrBold)];
+        lines = [lines, format_corr_block(sprintf('FAMILY 3: MRS vs TAPPING BEHAVIOR (Holm across %d tests)', height(corrBeh)), corrBeh)];
+        lines = [lines, format_corr_block('ROBUSTNESS: OUTLIERS EXCLUDED — MRS vs BOLD', robOutBold)];
+        lines = [lines, format_corr_block('ROBUSTNESS: OUTLIERS EXCLUDED — MRS vs BEHAVIOR', robOutBeh)];
+        lines = [lines, format_corr_block('ROBUSTNESS: WATER-REFERENCED (H2O) — MRS vs BOLD', robH2OBold)];
+        lines = [lines, format_corr_block('ROBUSTNESS: WATER-REFERENCED (H2O) — MRS vs BEHAVIOR', robH2OBeh)];
+    end
+
+    txt = strjoin(lines, newline);
+end
+
+function blk = format_bold_beh_block(T)
+    blk = {};
+    hasPrimary = ismember('p_holm_primary', T.Properties.VariableNames);
+    titleStr = sprintf('FAMILY 1: BOLD vs TAPPING BEHAVIOR (Holm across all %d tests', height(T));
+    if hasPrimary
+        titleStr = [titleStr sprintf('; Holm_primary across %d primary tests', sum(T.tier == "primary"))];
+    end
+    blk{end+1} = ['--- ' titleStr ') ---'];
+    blk{end+1} = sprintf('  %-9s %-24s %-24s  n    rho    95%% BCa CI          p_perm  p_holm  Holm_primary | Pearson r (p)       LOO rho [min, max]', ...
+        'Tier', 'Cluster', 'Outcome');
+    for r = 1:height(T)
+        hp = '     -      ';
+        if hasPrimary && ~isnan(T.p_holm_primary(r))
+            hp = sprintf('   %.4f    ', T.p_holm_primary(r));
+        end
+        blk{end+1} = sprintf('  %-9s %-24s %-24s %2d  %+.3f  [%+.3f, %+.3f]   %.4f  %.4f  %s | %+.3f (p=%.4f)  [%+.3f, %+.3f]', ...
+            char(T.tier(r)), char(T.cluster(r)), char(T.outcome(r)), T.n(r), ...
+            T.spearman_rho(r), T.bca_ci_lo(r), T.bca_ci_hi(r), T.p_perm(r), T.p_holm(r), hp, ...
+            T.pearson_r(r), T.pearson_p(r), T.loo_rho_min(r), T.loo_rho_max(r));
+    end
+    blk{end+1} = '';
+end
+
+function blk = format_corr_block(titleStr, T)
+    blk = {};
+    blk{end+1} = ['--- ' titleStr ' ---'];
+    if isempty(T)
+        blk{end+1} = '  No linked clusters or data.';
+        blk{end+1} = '';
+        return;
+    end
+    blk{end+1} = sprintf('  %-7s %-16s %-24s  n    rho    95%% BCa CI          p_perm  p_holm | Pearson r (p)       LOO rho [min, max]', ...
+        'Voxel', 'MRS metric', 'Outcome');
+    for r = 1:height(T)
+        logTag = ' ';
+        if T.pearson_log_x(r), logTag = '*'; end
+        blk{end+1} = sprintf('  %-7s %-16s %-24s %2d  %+.3f  [%+.3f, %+.3f]   %.4f  %.4f | %+.3f%s(p=%.4f)  [%+.3f, %+.3f]', ...
+            char(T.voxel(r)), char(T.mrs_metric(r)), char(T.outcome(r)), T.n(r), ...
+            T.spearman_rho(r), T.bca_ci_lo(r), T.bca_ci_hi(r), ...
+            T.p_perm(r), T.p_holm(r), ...
+            T.pearson_r(r), logTag, T.pearson_p(r), ...
+            T.loo_rho_min(r), T.loo_rho_max(r));
+    end
+    blk{end+1} = '  (* Pearson r computed on log-transformed Glx/GABA+)';
+    blk{end+1} = '';
+end
+
+% =========================================================================
+% Notes
+% - MRS inputs follow fsl_mrs_megapress_pipeline.sh (results.csv and
+%   <scan>/off/concentrations.csv) and fsl_mrs_megapress_qc.py (QC_FSL_MRS.xlsx).
+% - Edit-OFF Glx (and Glx/GABA+) is excluded when the scan fails QC or when
+%   off_lw_Hz, off_phase0_deg, or off_phase1_deg_ppm in QC_metrics exceeds
+%   mean +/- OFF_SD_THRESH * SD within its QC group (EXCLUDE_OFF_LW_PHASE = true).
+% - BOLD inputs are SPM level-1 contrast NIfTIs; ROI masks are resampled in
+%   world space via niftiinfo.Transform.T if dimensions differ.
+% - Behavioral inputs follow score_finger_tapping.py (run_summary.csv/.xlsx),
+%   with automatic condition-to-chronological session remapping when labelled
+%   by condition.
+% - Three correlation families are Holm-adjusted separately: all BOLD clusters
+%   vs behavior, each MRS voxel vs its linked BOLD cluster, and each MRS voxel
+%   vs behavior. If primary clusters are defined, a separate primary-family
+%   adjustment is also reported for BOLD vs behavior.
+% - Participants are those with BOLD and behavioral data. Each correlation
+%   uses participants with both values available.
+% - RNG_SEED starts the BOLD-behavior analysis and, separately, the MRS analyses.
+% - Two-sided permutation p-values use (sum(|r_perm| >= |r_obs|) + 1)/(N_PERM + 1).
+% =========================================================================
